@@ -2,7 +2,11 @@
 //! without EI.
 
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device, DeviceCapability, Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent, PointerMotionEvent, TouchCancelEvent, TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchUpEvent, UnusedEvent,
+    AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
+    DeviceCapability, Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent, Keycode,
+    PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent, PointerMotionEvent,
+    TouchCancelEvent, TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchUpEvent,
+    UnusedEvent,
 };
 use smithay::output::Output;
 use smithay::utils::Point;
@@ -48,7 +52,6 @@ impl InputBackend for RdInputBackend {
     type TabletToolProximityEvent = UnusedEvent;
     type TabletToolTipEvent = UnusedEvent;
     type TabletToolButtonEvent = UnusedEvent;
-
     type TabletPadButtonEvent = UnusedEvent;
     type TabletPadRingEvent = UnusedEvent;
     type TabletPadStripEvent = UnusedEvent;
@@ -151,6 +154,12 @@ fn tuple_axis<T>(tuple: (T, T), axis: Axis) -> T {
 
 impl PointerAxisEvent<RdInputBackend> for RdEventAdapter<RdPointerAxisEvent> {
     // TODO: test on both continuous and wheel
+
+    // FIXME: contradiction:
+    // - `fn amount` documentation says that this is in pixels
+    // - EI protocol says that a single scroll notch is 1.0
+    // - Niri converts v120 to delta with (x/120*15)
+
     fn amount(&self, axis: Axis) -> Option<f64> {
         Some(tuple_axis(self.inner.delta?, axis))
     }
@@ -246,7 +255,7 @@ pub struct RdTouchEvent<Extra> {
 pub struct UnitIntervalPointKind;
 
 pub struct RdAbsolutePosition {
-    /// Absolute position in the global bounding rectangle.
+    /// Position in the global bounding rectangle.
     pub pos: Point<f64, UnitIntervalPointKind>,
 }
 
@@ -266,7 +275,6 @@ impl AbsolutePositionEvent<RdInputBackend> for RdEventAdapter<RdTouchEvent<RdAbs
         self.inner.extra.pos.y
     }
 
-    // Position in global bounding rectangle
     fn x_transformed(&self, width: i32) -> f64 {
         self.inner.extra.pos.x * width as f64
     }
