@@ -279,6 +279,9 @@ impl State {
                 }
                 eis.flush();
             }
+            // Deliberately keep `sess.barriers`: Mutter clears them when disabling, but
+            // Deskflow's handleDisabled re-enables the session without re-adding its
+            // barriers. They are only cleared by ClearBarriers or session destruction.
             sess.pointer_buttons_pressed.clear();
             sess.keys_pressed.clear();
             sess.cancel_requested = false;
