@@ -345,6 +345,52 @@ async fn monitor_name(
     Ok(())
 }
 
+pub(crate) fn spawn_peer_disappearance_monitor<F>(
+    conn: &zbus::Connection,
+    mut on_disappeared: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(String) + Send + 'static,
+{
+    let conn = conn.clone();
+    let monitor_conn = conn.clone();
+    let monitor = async move {
+        let proxy = match fdo::DBusProxy::new(&monitor_conn).await {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                warn!("error creating DBusProxy to monitor peer disappearance: {err:?}");
+                return;
+            }
+        };
+        let mut stream = match proxy
+            .receive_name_owner_changed_with_args(&[(2, UniqueName::null_value())])
+            .await
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                warn!("error creating NameOwnerChanged stream: {err:?}");
+                return;
+            }
+        };
+        while let Some(signal) = stream.next().await {
+            let Ok(args) = signal.args() else {
+                continue;
+            };
+            let Some(name) = &**args.old_owner() else {
+                continue;
+            };
+            if args.new_owner().is_none() {
+                on_disappeared(name.to_string());
+            }
+        }
+    };
+    let task = conn
+        .executor()
+        .spawn(monitor, "monitor D-Bus peer disappearance");
+    task.detach();
+    Ok(())
+}
+
 fn try_start<I: Start>(iface: I, monitor: bool) -> Option<Connection> {
     match iface.start(monitor) {
         Ok(conn) => Some(conn),

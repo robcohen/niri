@@ -14,23 +14,23 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{self, DeserializeDict, OwnedObjectPath, Type};
 use zbus::{fdo, interface, ObjectServer};
 
-use super::{request_name, Start};
+use super::{request_name, spawn_peer_disappearance_monitor, Start};
+use crate::input_capture::capabilities::SUPPORTED_CAPABILITIES;
 use crate::utils::InputCaptureSessionId;
 
 pub type GetZonesReply = (u32, Vec<(u32, u32, i32, i32)>);
-
-/// Portal/XML capability bitmask layout.
-pub const CAPABILITY_KEYBOARD: u32 = 1 << 0;
-pub const CAPABILITY_POINTER: u32 = 1 << 1;
-pub const SUPPORTED_CAPABILITIES: u32 = CAPABILITY_KEYBOARD | CAPABILITY_POINTER;
 
 /// Ways the session object can be driven from the compositor thread.
 pub enum InputCaptureDBusToCalloop {
     CreateSession {
         id: InputCaptureSessionId,
+        peer: Option<String>,
         capabilities: u32,
         signal_ctx: SignalEmitter<'static>,
         reply: async_channel::Sender<fdo::Result<()>>,
+    },
+    PeerDisappeared {
+        peer: String,
     },
     RemoveSession {
         id: InputCaptureSessionId,
@@ -88,9 +88,17 @@ impl InputCapture {
 impl Start for InputCapture {
     fn start(self, monitor: bool) -> anyhow::Result<zbus::blocking::Connection> {
         let conn = zbus::blocking::Connection::session()?;
+        let to_calloop = self.to_calloop.clone();
         conn.object_server()
             .at("/org/gnome/Mutter/InputCapture", self)?;
         request_name(&conn, "org.gnome.Mutter.InputCapture", monitor)?;
+        if let Err(err) = spawn_peer_disappearance_monitor(conn.inner(), move |peer| {
+            if let Err(err) = to_calloop.send(InputCaptureDBusToCalloop::PeerDisappeared { peer }) {
+                warn!("error sending PeerDisappeared to calloop: {err:?}");
+            }
+        }) {
+            warn!("error monitoring input capture peers: {err:?}");
+        }
         Ok(conn)
     }
 }
@@ -143,6 +151,7 @@ impl InputCapture {
             .to_calloop
             .send(InputCaptureDBusToCalloop::CreateSession {
                 id: session_id,
+                peer,
                 capabilities,
                 signal_ctx,
                 reply: tx,

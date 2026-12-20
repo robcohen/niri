@@ -3,24 +3,20 @@
 use std::collections::HashSet;
 
 use smithay::backend::input::{
-    Axis, ButtonState, InputEvent, InputTime, KeyState, KeyboardKeyEvent, PointerAxisEvent,
-    PointerButtonEvent, PointerMotionEvent,
+    AbsolutePositionEvent, Axis, ButtonState, InputEvent, KeyState, KeyboardKeyEvent,
+    PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
-use smithay::input::keyboard::{xkb, Keysym};
+use smithay::input::keyboard::{xkb, Keycode, Keysym};
 use smithay::utils::{Logical, Point};
 
 use crate::dbus::mutter_input_capture::{InputCaptureDBusToCalloop, Session as DbusSession};
-use crate::input::dbus_remote_desktop_backend::{
-    RdAbsolutePosition, RdEventAdapter, RdInputBackend, RdPointerMotionAbsoluteEvent,
-    UnitIntervalPointKind,
-};
 use crate::input_capture::barriers::{
     barrier_hit, check_barrier, zones_from_ipc_outputs, BarrierSide, PointerBarrier, Zone,
 };
 use crate::input_capture::capabilities::requested_session_capabilities;
 use crate::input_capture::{CaptureState, InputCaptureSession};
 use crate::niri::State;
-use crate::utils::{InputCaptureSessionId, RemoteDesktopSessionId};
+use crate::utils::InputCaptureSessionId;
 
 impl State {
     fn input_capture_zones(&self) -> Vec<Zone> {
@@ -30,6 +26,7 @@ impl State {
     }
 
     pub fn on_ipc_outputs_changed_input_capture(&mut self) {
+        let zones = self.input_capture_zones();
         let ids: Vec<InputCaptureSessionId> =
             self.niri.input_capture.sessions.keys().copied().collect();
 
@@ -38,9 +35,10 @@ impl State {
                 let Some(sess) = self.niri.input_capture.sessions.get_mut(&id) else {
                     continue;
                 };
-                if sess.state == CaptureState::Closed {
+                if sess.zones == zones {
                     continue;
                 }
+                sess.zones = zones.clone();
                 sess.zones_serial = sess.zones_serial.wrapping_add(1);
                 sess.signal_ctx.clone()
             };
@@ -60,6 +58,7 @@ impl State {
         match msg {
             M::CreateSession {
                 id,
+                peer,
                 capabilities,
                 signal_ctx,
                 reply,
@@ -68,9 +67,11 @@ impl State {
                 let cancel_state = keymap.as_ref().map(|keymap| keymap.state());
                 let sess = InputCaptureSession {
                     state: CaptureState::Init,
+                    peer,
                     capabilities: requested_session_capabilities(capabilities),
                     signal_ctx,
                     zones_serial: 0,
+                    zones: self.input_capture_zones(),
                     barriers: Vec::new(),
                     activation_id: 0,
                     cancel_requested: false,
@@ -86,17 +87,32 @@ impl State {
                 self.niri.input_capture.sessions.insert(id, sess);
                 let _ = reply.send_blocking(Ok(()));
             }
+            M::PeerDisappeared { peer } => {
+                let ids: Vec<InputCaptureSessionId> = self
+                    .niri
+                    .input_capture
+                    .sessions
+                    .iter()
+                    .filter(|(_, sess)| sess.peer.as_deref() == Some(peer.as_str()))
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in ids {
+                    self.close_input_capture_session(id, false);
+                }
+            }
             M::RemoveSession { id } => {
                 self.close_input_capture_session(id, false);
             }
             M::GetZones { id, reply } => {
-                let zones = self
-                    .input_capture_zones()
-                    .into_iter()
-                    .map(|z| (z.width as u32, z.height as u32, z.x, z.y))
-                    .collect();
                 let res = match self.niri.input_capture.sessions.get(&id) {
-                    Some(sess) => Ok((sess.zones_serial, zones)),
+                    Some(sess) => {
+                        let zones = sess
+                            .zones
+                            .iter()
+                            .map(|z| (z.width as u32, z.height as u32, z.x, z.y))
+                            .collect();
+                        Ok((sess.zones_serial, zones))
+                    }
                     None => Err(zbus::fdo::Error::Failed("Unknown session".to_owned())),
                 };
                 let _ = reply.send_blocking(res);
@@ -107,7 +123,10 @@ impl State {
                 position,
                 reply,
             } => {
-                let zones = self.input_capture_zones();
+                let zones = match self.niri.input_capture.sessions.get(&id) {
+                    Some(sess) => sess.zones.clone(),
+                    None => Vec::new(),
+                };
                 let res = self.add_input_capture_barrier(id, serial, position, &zones);
                 let _ = reply.send_blocking(res);
             }
@@ -185,13 +204,21 @@ impl State {
     }
 
     fn enable_input_capture_session(&mut self, id: InputCaptureSessionId) -> zbus::fdo::Result<()> {
-        let (state, barriers, wants_pointer, wants_keyboard) =
+        if self.niri.is_locked() {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Session is locked".to_owned(),
+            ));
+        }
+        let (state, capabilities, barriers, zones, wants_pointer, wants_keyboard, has_eis) =
             match self.niri.input_capture.sessions.get(&id) {
                 Some(sess) => (
                     sess.state,
+                    sess.capabilities,
                     sess.barriers.clone(),
+                    sess.zones.clone(),
                     sess.want_eis_pointer,
                     sess.want_eis_keyboard,
+                    sess.eis.is_some() || sess.eis_token.is_some(),
                 ),
                 None => {
                     return Err(zbus::fdo::Error::Failed("Unknown session".to_owned()));
@@ -200,16 +227,45 @@ impl State {
         if state != CaptureState::Init {
             return Err(zbus::fdo::Error::Failed("Already enabled".to_owned()));
         }
+        if capabilities == 0 {
+            return Err(zbus::fdo::Error::Failed(
+                "No supported input capabilities requested".to_owned(),
+            ));
+        }
+        if !has_eis {
+            return Err(zbus::fdo::Error::Failed(
+                "Input capture session has no EIS receiver".to_owned(),
+            ));
+        }
 
-        if !barriers.is_empty() {
-            let zones = self.input_capture_zones();
-            for barrier in &barriers {
-                if let Err(msg) =
-                    check_barrier(&zones, barrier.x1, barrier.y1, barrier.x2, barrier.y2)
-                {
-                    return Err(zbus::fdo::Error::Failed(format!(
-                        "Failed to enable input capture: {msg}"
-                    )));
+        for barrier in &barriers {
+            if let Err(msg) = check_barrier(&zones, barrier.x1, barrier.y1, barrier.x2, barrier.y2)
+            {
+                return Err(zbus::fdo::Error::Failed(format!(
+                    "Failed to enable input capture: {msg}"
+                )));
+            }
+        }
+
+        // Refresh the keymap from the live seat in case the layout changed or the
+        // user configured a custom XKB file since the session was created.
+        if let Some(new_keymap) = self.compile_input_capture_keymap() {
+            let new_string = new_keymap.keymap_string();
+            let changed = self
+                .niri
+                .input_capture
+                .sessions
+                .get(&id)
+                .and_then(|sess| sess.keymap.as_ref())
+                .map(|keymap| keymap.keymap_string() != new_string)
+                .unwrap_or(true);
+            if changed {
+                if let Some(sess) = self.niri.input_capture.sessions.get_mut(&id) {
+                    if let Some(device) = sess.eis.as_mut().and_then(|eis| eis.keyboard.take()) {
+                        device.remove();
+                    }
+                    sess.keys_pressed.clear();
+                    sess.keymap = Some(new_keymap);
                 }
             }
         }
@@ -258,7 +314,7 @@ impl State {
             Some(sess) => sess.state,
             None => return,
         };
-        if state == CaptureState::Init || state == CaptureState::Closed {
+        if state == CaptureState::Init {
             return;
         }
 
@@ -303,6 +359,7 @@ impl State {
     }
 
     fn deactivate_input_capture_session(&mut self, id: InputCaptureSessionId) {
+        let live_mods = self.input_capture_live_mods();
         let (signal_ctx, activation_id) = {
             let Some(sess) = self.niri.input_capture.sessions.get_mut(&id) else {
                 return;
@@ -311,6 +368,34 @@ impl State {
                 return;
             }
             sess.state = CaptureState::Enabled;
+            let keys: Vec<Keycode> = sess.keys_pressed.drain().collect();
+            let buttons: Vec<u32> = sess.pointer_buttons_pressed.drain().collect();
+            if let Some(eis) = sess.eis.as_mut() {
+                if let Some(device) = &eis.pointer {
+                    if !buttons.is_empty() {
+                        if let Some(button) = device.interface::<reis::eis::Button>() {
+                            for code in buttons {
+                                button.button(code, reis::eis::button::ButtonState::Released);
+                            }
+                        }
+                        device.frame(eis.now_us());
+                    }
+                }
+                if let Some(device) = &eis.keyboard {
+                    if !keys.is_empty() {
+                        if let Some(keyboard) = device.interface::<reis::eis::Keyboard>() {
+                            for keycode in keys {
+                                keyboard.key(
+                                    keycode.raw().saturating_sub(8),
+                                    reis::eis::keyboard::KeyState::Released,
+                                );
+                            }
+                        }
+                        device.frame(eis.now_us());
+                    }
+                }
+                eis.flush();
+            }
             if let Some(eis) = sess.eis.as_ref() {
                 if let Some(device) = &eis.pointer {
                     device.stop_emulating();
@@ -320,12 +405,17 @@ impl State {
                 }
                 eis.flush();
             }
+            sess.cancel_state = sess
+                .keymap
+                .as_ref()
+                .map(|keymap| keymap.state_with_mods(live_mods));
             (sess.signal_ctx.clone(), sess.activation_id)
         };
 
         if self.niri.input_capture.active_session == Some(id) {
             self.niri.input_capture.active_session = None;
         }
+        self.niri.input_capture.last_absolute_location = None;
         self.niri.pointer_visibility = crate::niri::PointerVisibility::Visible;
         self.niri.queue_redraw_all();
 
@@ -341,18 +431,33 @@ impl State {
         id: InputCaptureSessionId,
         barrier_id: u32,
         pos: (f64, f64),
-    ) {
-        let (signal_ctx, activation_id) = {
+    ) -> bool {
+        if !self.can_activate_input_capture() {
+            return false;
+        }
+        let live_mods = self.input_capture_live_mods();
+        let activated = {
             let Some(sess) = self.niri.input_capture.sessions.get_mut(&id) else {
-                return;
+                return false;
             };
             if sess.state != CaptureState::Enabled {
-                return;
+                return false;
+            }
+            let has_devices = sess
+                .eis
+                .as_ref()
+                .is_some_and(|eis| eis.pointer.is_some() || eis.keyboard.is_some());
+            if !has_devices {
+                return false;
             }
             sess.state = CaptureState::Activated;
             sess.activation_id = sess.activation_id.wrapping_add(1);
             let activation_id = sess.activation_id;
             sess.cancel_requested = false;
+            sess.cancel_state = sess
+                .keymap
+                .as_ref()
+                .map(|keymap| keymap.state_with_mods(live_mods));
 
             async_io::block_on(async {
                 if let Err(err) =
@@ -371,14 +476,40 @@ impl State {
                 }
                 eis.flush();
             }
-            (sess.signal_ctx.clone(), activation_id)
+            true
         };
-        let _ = signal_ctx;
-        let _ = activation_id;
+        if !activated {
+            return false;
+        }
+        self.input_capture_send_modifiers(id);
 
         self.niri.input_capture.active_session = Some(id);
+        self.niri.input_capture.last_absolute_location = None;
         self.niri.pointer_visibility = crate::niri::PointerVisibility::Hidden;
         self.niri.queue_redraw_all();
+        true
+    }
+
+    fn can_activate_input_capture(&self) -> bool {
+        if self.niri.is_locked() || self.niri.input_capture.active_session.is_some() {
+            return false;
+        }
+        if !self.niri.input_capture.pressed_keys.is_empty()
+            || !self.niri.input_capture.pressed_buttons.is_empty()
+        {
+            return false;
+        }
+        if let Some(pointer) = self.niri.seat.get_pointer() {
+            if pointer.is_grabbed() {
+                return false;
+            }
+        }
+        if let Some(keyboard) = self.niri.seat.get_keyboard() {
+            if keyboard.is_grabbed() {
+                return false;
+            }
+        }
+        true
     }
 
     fn release_input_capture_session(
@@ -408,47 +539,68 @@ impl State {
         let Some(mut sess) = self.niri.input_capture.sessions.remove(&id) else {
             return;
         };
-        if sess.state != CaptureState::Closed {
-            sess.state = CaptureState::Closed;
-            if let Some(token) = sess.eis_token.take() {
-                self.niri.event_loop.remove(token);
-            }
-            sess.eis = None;
-            if emit_closed {
-                async_io::block_on(async {
-                    if let Err(err) = DbusSession::closed(&sess.signal_ctx).await {
-                        warn!("error emitting input capture Closed: {err:?}");
-                    }
-                });
-            }
+        if let Some(token) = sess.eis_token.take() {
+            self.niri.event_loop.remove(token);
         }
+        sess.eis = None;
+        if emit_closed {
+            async_io::block_on(async {
+                if let Err(err) = DbusSession::closed(&sess.signal_ctx).await {
+                    warn!("error emitting input capture Closed: {err:?}");
+                }
+            });
+        }
+        self.unregister_input_capture_session_object(id);
         if self.niri.input_capture.active_session == Some(id) {
             self.niri.input_capture.active_session = None;
         }
     }
 
-    fn input_capture_warp_pointer(&mut self, x: f64, y: f64) {
-        let Some(bounds) = ({
-            let ipc_outputs = self.backend.ipc_outputs();
-            let ipc_outputs = ipc_outputs.lock().unwrap();
-            crate::utils::global_bounding_rectangle_ipc(&ipc_outputs)
-        }) else {
+    fn unregister_input_capture_session_object(&mut self, id: InputCaptureSessionId) {
+        let Some(server) = self
+            .niri
+            .dbus
+            .as_ref()
+            .and_then(|dbus| dbus.conn_input_capture.as_ref())
+            .map(|conn| conn.object_server().inner().clone())
+        else {
             return;
         };
-        let x = x.clamp(bounds.loc.x as f64, (bounds.loc.x + bounds.size.w) as f64);
-        let y = y.clamp(bounds.loc.y as f64, (bounds.loc.y + bounds.size.h) as f64);
-        let pos = Point::<f64, UnitIntervalPointKind>::new(
-            (x - bounds.loc.x as f64) / bounds.size.w as f64,
-            (y - bounds.loc.y as f64) / bounds.size.h as f64,
-        );
-        let session_id = RemoteDesktopSessionId::from(0);
-        self.process_input_event::<RdInputBackend>(InputEvent::PointerMotionAbsolute {
-            event: RdEventAdapter {
-                session_id,
-                time: InputTime::now(),
-                inner: RdPointerMotionAbsoluteEvent(RdAbsolutePosition { pos }),
-            },
+        let path = format!("/org/gnome/Mutter/InputCapture/Session/u{}", id.get());
+        async_io::block_on(async move {
+            if let Err(err) = server.remove::<DbusSession, _>(path).await {
+                warn!("error removing input capture session object: {err:?}");
+            }
         });
+    }
+
+    fn input_capture_bounds(&self) -> Option<smithay::utils::Rectangle<i32, Logical>> {
+        let ipc_outputs = self.backend.ipc_outputs();
+        let ipc_outputs = ipc_outputs.lock().unwrap();
+        crate::utils::global_bounding_rectangle_ipc(&ipc_outputs)
+    }
+
+    fn input_capture_warp_pointer(&mut self, x: f64, y: f64) {
+        let Some(bounds) = self.input_capture_bounds() else {
+            return;
+        };
+        if bounds.size.w <= 0 || bounds.size.h <= 0 {
+            return;
+        }
+        let x = x.clamp(
+            bounds.loc.x as f64,
+            (bounds.loc.x + bounds.size.w - 1) as f64,
+        );
+        let y = y.clamp(
+            bounds.loc.y as f64,
+            (bounds.loc.y + bounds.size.h - 1) as f64,
+        );
+        if let Some(pointer) = self.niri.seat.get_pointer() {
+            // Set the location directly: the release position must not run through
+            // barrier hit-testing, focus-follows-mouse, or idle/activity logic.
+            pointer.set_location(Point::from((x, y)));
+        }
+        self.niri.queue_redraw_all();
     }
 
     /// Returns true if the event was consumed by an active input capture session.
@@ -456,6 +608,23 @@ impl State {
         &mut self,
         event: &InputEvent<I>,
     ) -> bool {
+        if let InputEvent::Keyboard { event } = event {
+            let keycode = event.key_code();
+            if event.state() == KeyState::Pressed {
+                self.niri.input_capture.pressed_keys.insert(keycode);
+            } else {
+                self.niri.input_capture.pressed_keys.remove(&keycode);
+            }
+        }
+        if let InputEvent::PointerButton { event } = event {
+            let code = event.button_code();
+            if event.state() == ButtonState::Pressed {
+                self.niri.input_capture.pressed_buttons.insert(code);
+            } else {
+                self.niri.input_capture.pressed_buttons.remove(&code);
+            }
+        }
+
         let Some(id) = self.niri.input_capture.active_session else {
             return false;
         };
@@ -467,9 +636,16 @@ impl State {
                 self.input_capture_send_pointer_motion(id, dx, dy);
                 true
             }
-            InputEvent::PointerMotionAbsolute { .. } => {
-                // Input capture only advertises a relative pointer; ignore
-                // absolute motion while captured.
+            InputEvent::PointerMotionAbsolute { event } => {
+                // Input capture only advertises a relative pointer; translate absolute
+                // motion into relative deltas instead of silently dropping it.
+                let Some(bounds) = self.input_capture_bounds() else {
+                    return true;
+                };
+                let pos = event.position_transformed(bounds.size) + bounds.loc.to_f64();
+                if let Some(prev) = self.niri.input_capture.last_absolute_location.replace(pos) {
+                    self.input_capture_send_pointer_motion(id, pos.x - prev.x, pos.y - prev.y);
+                }
                 true
             }
             InputEvent::PointerButton { event } => {
@@ -500,6 +676,7 @@ impl State {
                 let pressed = event.state() == KeyState::Pressed;
 
                 let mut cancel_combo = false;
+                let mut mods = None;
                 if let Some(sess) = self.niri.input_capture.sessions.get_mut(&id) {
                     if let Some(state) = sess.cancel_state.as_mut() {
                         let direction = if pressed {
@@ -518,6 +695,7 @@ impl State {
                             cancel_combo = true;
                         }
                     }
+                    mods = sess.current_modifiers();
 
                     if pressed {
                         sess.keys_pressed.insert(keycode);
@@ -528,7 +706,7 @@ impl State {
                         sess.cancel_requested = true;
                     }
                 }
-                self.input_capture_send_key(id, keycode, pressed);
+                self.input_capture_send_key(id, keycode, pressed, mods);
                 self.maybe_disable_cancelled_input_capture(id);
                 true
             }
@@ -558,6 +736,9 @@ impl State {
         old: Point<f64, Logical>,
         new: Point<f64, Logical>,
     ) -> bool {
+        if !self.can_activate_input_capture() {
+            return false;
+        }
         let hit = {
             let sessions = &self.niri.input_capture.sessions;
             sessions.iter().find_map(|(id, sess)| {
@@ -580,7 +761,37 @@ impl State {
             BarrierSide::Left | BarrierSide::Right => pos.0 = barrier.x1 as f64,
             BarrierSide::Top | BarrierSide::Bottom => pos.1 = barrier.y1 as f64,
         }
-        self.activate_input_capture_session(id, barrier.id, pos);
-        true
+        self.activate_input_capture_session(id, barrier.id, pos)
+    }
+}
+
+impl InputCaptureSession {
+    pub(super) fn current_modifiers(&self) -> Option<(u32, u32, u32, u32)> {
+        let state = self.cancel_state.as_ref()?;
+        Some((
+            state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            state.serialize_mods(xkb::STATE_MODS_LOCKED),
+            state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+        ))
+    }
+}
+
+impl State {
+    pub fn on_session_lock_input_capture(&mut self) {
+        self.niri.input_capture.pressed_keys.clear();
+        self.niri.input_capture.pressed_buttons.clear();
+        self.niri.input_capture.last_absolute_location = None;
+        let ids: Vec<InputCaptureSessionId> = self
+            .niri
+            .input_capture
+            .sessions
+            .iter()
+            .filter(|(_, sess)| sess.state != CaptureState::Init)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.disable_input_capture_session(id, true);
+        }
     }
 }

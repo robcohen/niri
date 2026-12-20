@@ -1,47 +1,69 @@
 //! Keymap compilation shared by InputCapture sessions.
 
-use smithay::input::keyboard::{xkb, KeymapFile};
+use smithay::input::keyboard::{xkb, KeymapFile, SerializedMods};
 
 use crate::niri::State;
 
-/// A keymap compiled from the compositor's XKB configuration.
-#[derive(Clone)]
+/// A keymap compiled from the compositor's live XKB keymap.
 pub(super) struct CompiledKeymap {
     keymap: xkb::Keymap,
+    mods: SerializedMods,
 }
 
 impl CompiledKeymap {
-    pub(super) fn from_config(xkb_config: &niri_config::Xkb) -> Option<Self> {
-        let config = xkb_config.to_xkb_config();
-        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkb::Keymap::new_from_names(
-            &context,
-            config.rules,
-            config.model,
-            config.layout,
-            config.variant,
-            config.options,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )?;
-        Some(Self { keymap })
+    pub(super) fn state(&self) -> xkb::State {
+        self.state_with_mods(self.mods)
     }
 
-    pub(super) fn state(&self) -> xkb::State {
-        xkb::State::new(&self.keymap)
+    pub(super) fn state_with_mods(&self, mods: SerializedMods) -> xkb::State {
+        let mut state = xkb::State::new(&self.keymap);
+        state.update_mask(
+            mods.depressed,
+            mods.latched,
+            mods.locked,
+            0,
+            0,
+            mods.layout_effective,
+        );
+        state
     }
 
     pub(super) fn file(&self) -> KeymapFile {
         KeymapFile::new(&self.keymap)
     }
+
+    pub(super) fn keymap_string(&self) -> String {
+        self.keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+    }
 }
 
 impl State {
-    pub(super) fn compile_input_capture_keymap(&self) -> Option<CompiledKeymap> {
-        let config = self.niri.config.borrow();
-        let keymap = CompiledKeymap::from_config(&config.input.keyboard.xkb);
+    pub(super) fn input_capture_live_mods(&self) -> SerializedMods {
+        self.niri
+            .seat
+            .get_keyboard()
+            .map(|keyboard| keyboard.modifier_state().serialized)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn compile_input_capture_keymap(&mut self) -> Option<CompiledKeymap> {
+        let keyboard = self.niri.seat.get_keyboard()?;
+        let keymap_string = keyboard.with_xkb_state(self, |ctx| {
+            let xkb = ctx.xkb().lock().unwrap();
+            xkb.keymap_as_string()
+        });
+        let mods = keyboard.modifier_state().serialized;
+
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            keymap_string,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        );
         if keymap.is_none() {
             warn!("error compiling keymap for input capture");
         }
-        keymap
+        keymap.map(|keymap| CompiledKeymap { keymap, mods })
     }
 }

@@ -3,9 +3,10 @@
 use enumflags2::BitFlags;
 use reis::request::DeviceCapability;
 
-use crate::dbus::mutter_input_capture::{
-    CAPABILITY_KEYBOARD, CAPABILITY_POINTER, SUPPORTED_CAPABILITIES,
-};
+/// Portal/XML capability bitmask layout.
+pub const CAPABILITY_KEYBOARD: u32 = 1 << 0;
+pub const CAPABILITY_POINTER: u32 = 1 << 1;
+pub const SUPPORTED_CAPABILITIES: u32 = CAPABILITY_KEYBOARD | CAPABILITY_POINTER;
 
 /// Intersects the requested D-Bus capability mask with what niri implements.
 pub(crate) fn requested_session_capabilities(requested: u32) -> u32 {

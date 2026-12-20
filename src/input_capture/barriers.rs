@@ -63,14 +63,16 @@ fn barrier_adjacency(zone: Zone, x1: i32, y1: i32, x2: i32, y2: i32) -> LineAdja
 
     if x1 == x2 {
         let x = x1;
-        if x < zone.x || x > zone.x + zone.width {
+        let zone_right = zone.x + zone.width;
+        let zone_bottom = zone.y + zone.height - 1;
+        if x < zone.x || x > zone_right {
             return LineAdjacency::None;
         }
-        if y_max < zone.y || y_min >= zone.y + zone.height {
+        if y_max < zone.y || y_min > zone_bottom {
             return LineAdjacency::None;
         }
-        if zone.x + zone.width == x || zone.x == x {
-            if y_max > zone.y + zone.height || y_min < zone.y {
+        if x == zone.x || x == zone_right {
+            if y_max > zone_bottom || y_min < zone.y {
                 LineAdjacency::Partial
             } else {
                 LineAdjacency::Contained
@@ -80,14 +82,16 @@ fn barrier_adjacency(zone: Zone, x1: i32, y1: i32, x2: i32, y2: i32) -> LineAdja
         }
     } else if y1 == y2 {
         let y = y1;
-        if y < zone.y || y > zone.y + zone.height {
+        let zone_right = zone.x + zone.width - 1;
+        let zone_bottom = zone.y + zone.height;
+        if y < zone.y || y > zone_bottom {
             return LineAdjacency::None;
         }
-        if x_max < zone.x || x_min >= zone.x + zone.width {
+        if x_max < zone.x || x_min > zone_right {
             return LineAdjacency::None;
         }
-        if zone.y + zone.height == y || zone.y == y {
-            if x_max > zone.x + zone.width || x_min < zone.x {
+        if zone_bottom == y || zone.y == y {
+            if x_max > zone_right || x_min < zone.x {
                 LineAdjacency::Partial
             } else {
                 LineAdjacency::Contained
@@ -154,37 +158,41 @@ pub(crate) fn barrier_hit(
     old: Point<f64, Logical>,
     new: Point<f64, Logical>,
 ) -> bool {
-    // Niri clamps the pointer to [x, x + width - 1], so a barrier on the
-    // right/bottom edge lives one pixel outside the last addressable position.
     let (min_x, max_x) = (barrier.x1.min(barrier.x2), barrier.x1.max(barrier.x2));
     let (min_y, max_y) = (barrier.y1.min(barrier.y2), barrier.y1.max(barrier.y2));
 
     match barrier.side {
-        BarrierSide::Left => {
-            old.x >= barrier.x1 as f64
-                && new.x < barrier.x1 as f64
-                && old.y >= min_y as f64
-                && old.y <= max_y as f64
+        BarrierSide::Left | BarrierSide::Right => {
+            let edge = barrier.x1 as f64;
+            let crossed = match barrier.side {
+                BarrierSide::Left => old.x >= edge && new.x < edge,
+                BarrierSide::Right => old.x < edge && new.x >= edge,
+                _ => unreachable!(),
+            };
+            if !crossed || new.x == old.x {
+                return false;
+            }
+
+            // Check the barrier at the actual crossing point along the segment, not at
+            // the old or new orthogonal coordinate.
+            let t = (edge - old.x) / (new.x - old.x);
+            let y = old.y + (new.y - old.y) * t;
+            y >= min_y as f64 && y <= max_y as f64
         }
-        BarrierSide::Right => {
-            let max_inside = barrier.x1 as f64 - 1.0;
-            old.x <= max_inside
-                && new.x > max_inside
-                && old.y >= min_y as f64
-                && old.y <= max_y as f64
-        }
-        BarrierSide::Top => {
-            old.y >= barrier.y1 as f64
-                && new.y < barrier.y1 as f64
-                && old.x >= min_x as f64
-                && old.x <= max_x as f64
-        }
-        BarrierSide::Bottom => {
-            let max_inside = barrier.y1 as f64 - 1.0;
-            old.y <= max_inside
-                && new.y > max_inside
-                && old.x >= min_x as f64
-                && old.x <= max_x as f64
+        BarrierSide::Top | BarrierSide::Bottom => {
+            let edge = barrier.y1 as f64;
+            let crossed = match barrier.side {
+                BarrierSide::Top => old.y >= edge && new.y < edge,
+                BarrierSide::Bottom => old.y < edge && new.y >= edge,
+                _ => unreachable!(),
+            };
+            if !crossed || new.y == old.y {
+                return false;
+            }
+
+            let t = (edge - old.y) / (new.y - old.y);
+            let x = old.x + (new.x - old.x) * t;
+            x >= min_x as f64 && x <= max_x as f64
         }
     }
 }

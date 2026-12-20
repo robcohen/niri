@@ -1,7 +1,6 @@
 //! EIS transport for InputCapture sessions.
 
 use std::io;
-use std::time::Instant;
 
 use calloop::PostAction;
 use reis::calloop::EisRequestSourceEvent;
@@ -14,23 +13,24 @@ use smithay::backend::libei::EiRegion;
 use crate::input_capture::capabilities::{filter_requested_device_capabilities, seat_capabilities};
 use crate::input_capture::CaptureState;
 use crate::niri::State;
-use crate::utils::{ei_regions, InputCaptureSessionId};
+use crate::utils::{ei_regions, get_monotonic_time, InputCaptureSessionId};
 
 pub(super) struct CaptureEis {
     pub(super) connection: Connection,
     pub(super) seat: Seat,
     pub(super) pointer: Option<Device>,
     pub(super) keyboard: Option<Device>,
-    pub(super) start: Instant,
 }
 
 impl CaptureEis {
     pub(super) fn now_us(&self) -> u64 {
-        self.start.elapsed().as_micros() as u64
+        get_monotonic_time().as_micros() as u64
     }
 
     pub(super) fn flush(&self) {
-        let _ = self.connection.flush();
+        if let Err(err) = self.connection.flush() {
+            warn!("error flushing input capture EIS connection: {err:?}");
+        }
     }
 }
 
@@ -63,12 +63,13 @@ impl State {
         want_keyboard: bool,
         start_emulating_if_active: bool,
     ) -> Result<(), String> {
-        let Some((session_capabilities, keymap)) = self
-            .niri
-            .input_capture
-            .sessions
-            .get(&id)
-            .map(|sess| (sess.capabilities, sess.keymap.as_ref().cloned()))
+        let Some((session_capabilities, keymap_file)) =
+            self.niri.input_capture.sessions.get(&id).map(|sess| {
+                (
+                    sess.capabilities,
+                    sess.keymap.as_ref().map(|keymap| keymap.file()),
+                )
+            })
         else {
             return Ok(());
         };
@@ -108,8 +109,7 @@ impl State {
         }
 
         if want_keyboard && eis.keyboard.is_none() {
-            let keymap = keymap.ok_or_else(|| "Backend has no keymap".to_owned())?;
-            let file = keymap.file();
+            let file = keymap_file.ok_or_else(|| "Backend has no keymap".to_owned())?;
             let device = eis.seat.add_device(
                 Some("captured keyboard"),
                 DeviceType::Virtual,
@@ -199,7 +199,7 @@ impl State {
                         Some("Input capture requires a receiver client"),
                     );
                     let _ = connection.flush();
-                    self.clear_input_capture_eis_session(id, false);
+                    self.clear_input_capture_eis_session(id, true);
                     return Ok(PostAction::Remove);
                 }
 
@@ -224,14 +224,13 @@ impl State {
                     seat,
                     pointer: None,
                     keyboard: None,
-                    start: Instant::now(),
                 });
             }
             EisRequestSourceEvent::Request(request) => match request {
                 EisRequest::Bind(bind) => {
                     let want_pointer = bind.capabilities.contains(DeviceCapability::Pointer)
-                        && bind.capabilities.contains(DeviceCapability::Button)
-                        && bind.capabilities.contains(DeviceCapability::Scroll);
+                        || bind.capabilities.contains(DeviceCapability::Button)
+                        || bind.capabilities.contains(DeviceCapability::Scroll);
                     let want_keyboard = bind.capabilities.contains(DeviceCapability::Keyboard);
 
                     if !want_pointer && !want_keyboard {
@@ -243,6 +242,15 @@ impl State {
                             want_keyboard,
                             true,
                         );
+                        let is_active = self
+                            .niri
+                            .input_capture
+                            .sessions
+                            .get(&id)
+                            .is_some_and(|sess| sess.state == CaptureState::Activated);
+                        if is_active {
+                            self.input_capture_send_modifiers(id);
+                        }
                     }
                     if let Some(sess) = self.niri.input_capture.sessions.get(&id) {
                         if let Some(eis) = &sess.eis {
@@ -267,6 +275,16 @@ impl State {
                     }
                     device.remove();
                     eis.flush();
+                    let no_devices = self
+                        .niri
+                        .input_capture
+                        .sessions
+                        .get(&id)
+                        .and_then(|sess| sess.eis.as_ref())
+                        .is_some_and(|eis| eis.pointer.is_none() && eis.keyboard.is_none());
+                    if no_devices {
+                        self.disable_input_capture_session(id, true);
+                    }
                 }
                 EisRequest::Disconnect => {
                     self.clear_input_capture_eis_session(id, true);
@@ -290,13 +308,39 @@ impl State {
 
     fn with_input_capture_eis<F>(&mut self, id: InputCaptureSessionId, f: F)
     where
-        F: FnOnce(&CaptureEis),
+        F: FnOnce(&mut CaptureEis),
     {
-        if let Some(sess) = self.niri.input_capture.sessions.get(&id) {
-            if let Some(eis) = sess.eis.as_ref() {
+        if let Some(sess) = self.niri.input_capture.sessions.get_mut(&id) {
+            if let Some(eis) = sess.eis.as_mut() {
                 f(eis);
             }
         }
+    }
+
+    fn send_input_capture_modifiers(eis: &mut CaptureEis, mods: (u32, u32, u32, u32)) {
+        if let Some(device) = &eis.keyboard {
+            if let Some(keyboard) = device.interface::<reis::eis::Keyboard>() {
+                eis.connection.with_next_serial(|serial| {
+                    keyboard.modifiers(serial, mods.0, mods.1, mods.2, mods.3);
+                });
+            }
+        }
+    }
+
+    pub(super) fn input_capture_send_modifiers(&mut self, id: InputCaptureSessionId) {
+        let Some(mods) = self
+            .niri
+            .input_capture
+            .sessions
+            .get(&id)
+            .and_then(|sess| sess.current_modifiers())
+        else {
+            return;
+        };
+        self.with_input_capture_eis(id, |eis| {
+            Self::send_input_capture_modifiers(eis, mods);
+            eis.flush();
+        });
     }
 
     pub(super) fn input_capture_send_pointer_motion(
@@ -345,6 +389,7 @@ impl State {
         id: InputCaptureSessionId,
         keycode: Keycode,
         pressed: bool,
+        mods: Option<(u32, u32, u32, u32)>,
     ) {
         self.with_input_capture_eis(id, |eis| {
             if let Some(device) = &eis.keyboard {
@@ -359,6 +404,9 @@ impl State {
                     );
                 }
                 device.frame(eis.now_us());
+            }
+            if let Some(mods) = mods {
+                Self::send_input_capture_modifiers(eis, mods);
             }
             eis.flush();
         });

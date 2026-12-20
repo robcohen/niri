@@ -23,23 +23,27 @@
 //!   the session about a second later without re-adding its barriers, so clearing them here would
 //!   silently break capture after the first disable.
 //!
+//! The session can be cancelled with `Super+Shift+Escape` while active.
+//!
 //! Threat model: this is a compositor-side implementation of the Mutter
 //! protocol, not a portal. Consent and the "remember this selection" policy are
 //! enforced by `xdg-desktop-portal-gnome` in front of `CreateSession`. Like
 //! Mutter and KWin, niri does not restrict `CreateSession` to the portal's
-//! D-Bus peer and does not disable capture on session lock; any process with
-//! access to the user's session bus can create a session, connect EIS and drive
-//! input. Session objects do check that methods come from the peer that created
-//! them, and EIS connections only accept receiver contexts.
+//! D-Bus peer; any process with access to the user's session bus can create a
+//! session, connect EIS and drive input. Session objects do check that methods
+//! come from the peer that created them, and EIS connections only accept
+//! receiver contexts. Capture is disabled whenever the session locks, and an
+//! EIS receiver must be connected before the session can be enabled.
 
 use std::collections::{HashMap, HashSet};
 
-use barriers::PointerBarrier;
+use barriers::{PointerBarrier, Zone};
 use calloop::RegistrationToken;
 use eis::CaptureEis;
 use keymap::CompiledKeymap;
 use smithay::backend::input::Keycode;
 use smithay::input::keyboard::xkb;
+use smithay::utils::{Logical, Point};
 use zbus::object_server::SignalEmitter;
 
 use crate::utils::InputCaptureSessionId;
@@ -54,6 +58,9 @@ mod session;
 pub struct InputCaptureState {
     pub sessions: HashMap<InputCaptureSessionId, InputCaptureSession>,
     pub active_session: Option<InputCaptureSessionId>,
+    pub pressed_keys: HashSet<Keycode>,
+    pub pressed_buttons: HashSet<u32>,
+    pub last_absolute_location: Option<Point<f64, Logical>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,14 +68,15 @@ pub(super) enum CaptureState {
     Init,
     Enabled,
     Activated,
-    Closed,
 }
 
 pub struct InputCaptureSession {
     state: CaptureState,
+    peer: Option<String>,
     capabilities: u32,
     signal_ctx: SignalEmitter<'static>,
     zones_serial: u32,
+    zones: Vec<Zone>,
     barriers: Vec<PointerBarrier>,
     activation_id: u32,
     cancel_requested: bool,

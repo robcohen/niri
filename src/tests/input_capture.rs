@@ -2,14 +2,12 @@ use enumflags2::BitFlags;
 use reis::request::DeviceCapability;
 use smithay::utils::Point;
 
-use crate::dbus::mutter_input_capture::{
-    CAPABILITY_KEYBOARD, CAPABILITY_POINTER, SUPPORTED_CAPABILITIES,
-};
 use crate::input_capture::barriers::{
     barrier_hit, check_barrier, BarrierSide, PointerBarrier, Zone,
 };
 use crate::input_capture::capabilities::{
     filter_requested_device_capabilities, requested_session_capabilities, seat_capabilities,
+    CAPABILITY_KEYBOARD, CAPABILITY_POINTER, SUPPORTED_CAPABILITIES,
 };
 
 fn zone(x: i32, y: i32, width: i32, height: i32) -> Zone {
@@ -36,14 +34,14 @@ fn barrier(side: BarrierSide, x1: i32, y1: i32, x2: i32, y2: i32) -> PointerBarr
 fn check_barrier_accepts_outer_monitor_edges() {
     let zones = [zone(0, 0, 100, 100)];
 
-    assert_eq!(check_barrier(&zones, 0, 0, 0, 100), Ok(BarrierSide::Left));
+    assert_eq!(check_barrier(&zones, 0, 0, 0, 99), Ok(BarrierSide::Left));
     assert_eq!(
-        check_barrier(&zones, 100, 0, 100, 100),
+        check_barrier(&zones, 100, 0, 100, 99),
         Ok(BarrierSide::Right)
     );
-    assert_eq!(check_barrier(&zones, 0, 0, 100, 0), Ok(BarrierSide::Top));
+    assert_eq!(check_barrier(&zones, 0, 0, 99, 0), Ok(BarrierSide::Top));
     assert_eq!(
-        check_barrier(&zones, 0, 100, 100, 100),
+        check_barrier(&zones, 0, 100, 99, 100),
         Ok(BarrierSide::Bottom)
     );
 }
@@ -73,15 +71,25 @@ fn check_barrier_rejects_overlap_and_partial_edges() {
     let zones = [zone(0, 0, 100, 100)];
 
     assert_eq!(
-        check_barrier(&zones, 50, 0, 50, 100),
+        check_barrier(&zones, 50, 0, 50, 99),
         Err("Line overlaps with monitor region".to_owned())
     );
     assert_eq!(
-        check_barrier(&zones, 0, 50, 100, 50),
+        check_barrier(&zones, 0, 50, 99, 50),
         Err("Line overlaps with monitor region".to_owned())
     );
     assert_eq!(
         check_barrier(&zones, 0, -10, 0, 50),
+        Err("Line partially with monitor region".to_owned())
+    );
+    // Portal endpoints lie inside the zone: a vertical edge ends at height - 1 and a
+    // horizontal edge ends at width - 1.
+    assert_eq!(
+        check_barrier(&zones, 0, 0, 0, 100),
+        Err("Line partially with monitor region".to_owned())
+    );
+    assert_eq!(
+        check_barrier(&zones, 0, 0, 100, 0),
         Err("Line partially with monitor region".to_owned())
     );
 }
@@ -91,11 +99,11 @@ fn check_barrier_rejects_non_adjacent() {
     let zones = [zone(0, 0, 100, 100)];
 
     assert_eq!(
-        check_barrier(&zones, 200, 0, 200, 100),
+        check_barrier(&zones, 200, 0, 200, 99),
         Err("Barrier is not adjacent to any monitor".to_owned())
     );
     assert_eq!(
-        check_barrier(&zones, 0, 200, 100, 200),
+        check_barrier(&zones, 0, 200, 99, 200),
         Err("Barrier is not adjacent to any monitor".to_owned())
     );
 }
@@ -106,15 +114,14 @@ fn check_barrier_handles_adjacent_monitors() {
 
     // A barrier between two monitors is adjacent to both, which is rejected.
     assert_eq!(
-        check_barrier(&zones, 100, 0, 100, 100),
+        check_barrier(&zones, 100, 0, 100, 99),
         Err("Adjacent to multiple monitor edges".to_owned())
     );
 
-    // A point in the shared edge is already covered by the first monitor's left
-    // edge check; only outer edges are valid capture barriers.
-    assert_eq!(check_barrier(&zones, 0, 0, 0, 100), Ok(BarrierSide::Left));
+    // Only outer edges are valid capture barriers.
+    assert_eq!(check_barrier(&zones, 0, 0, 0, 99), Ok(BarrierSide::Left));
     assert_eq!(
-        check_barrier(&zones, 200, 0, 200, 100),
+        check_barrier(&zones, 200, 0, 200, 99),
         Ok(BarrierSide::Right)
     );
 }
@@ -156,21 +163,33 @@ fn barrier_hit_left_edge_and_y_range() {
 }
 
 #[test]
-fn barrier_hit_right_edge_uses_last_addressable_pixel() {
+fn barrier_hit_checks_interpolated_crossing_point() {
+    let left = barrier(BarrierSide::Left, 0, 10, 0, 30);
+
+    // Diagonal motion crosses the edge between the two samples, at y = 15.
+    assert!(barrier_hit(
+        &left,
+        Point::from((1.0, 5.0)),
+        Point::from((-1.0, 25.0))
+    ));
+    // The same diagonal crosses at y = 5, outside the barrier's y range.
+    assert!(!barrier_hit(
+        &left,
+        Point::from((1.0, -5.0)),
+        Point::from((-1.0, 15.0))
+    ));
+}
+
+#[test]
+fn barrier_hit_right_edge_catches_fractional_crossing() {
     let right = barrier(BarrierSide::Right, 100, 0, 100, 100);
 
-    // Niri clamps the pointer at x = width - 1, one pixel inside the barrier.
     assert!(barrier_hit(
         &right,
         Point::from((99.0, 50.0)),
         Point::from((100.0, 50.0))
     ));
     assert!(barrier_hit(
-        &right,
-        Point::from((98.0, 50.0)),
-        Point::from((100.0, 50.0))
-    ));
-    assert!(!barrier_hit(
         &right,
         Point::from((99.5, 50.0)),
         Point::from((100.0, 50.0))
@@ -228,10 +247,15 @@ fn barrier_hit_top_and_bottom_edges() {
         Point::from((20.0, 98.0)),
         Point::from((20.0, 100.0))
     ));
-    assert!(!barrier_hit(
+    assert!(barrier_hit(
         &bottom,
         Point::from((20.0, 99.5)),
         Point::from((20.0, 100.0))
+    ));
+    assert!(!barrier_hit(
+        &bottom,
+        Point::from((20.0, 100.0)),
+        Point::from((20.0, 101.0))
     ));
 }
 
