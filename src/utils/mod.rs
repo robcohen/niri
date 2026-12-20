@@ -667,6 +667,37 @@ pub fn cause_panic() {
     let _ = a - b;
 }
 
+/// Returns the [EI regions](smithay::backend::libei::EiRegion) to advertise for the current
+/// outputs.
+#[cfg(feature = "xdp-gnome-remote-desktop")]
+pub fn ei_regions(ipc_outputs: &IpcOutputMap) -> Vec<smithay::backend::libei::EiRegion> {
+    let Some(bounding_rect) = global_bounding_rectangle_ipc(ipc_outputs) else {
+        return Vec::new();
+    };
+
+    ipc_outputs
+        .values()
+        .filter_map(|output| {
+            let logical = output.logical?;
+
+            Some(smithay::backend::libei::EiRegion {
+                // EI doesn't allow negative positions, so the regions are offset by the
+                // bounding rectangle origin. Absolute positions get the origin added back
+                // in `NiriInputDevice::absolute_position_origin`.
+                rect: Rectangle::new(
+                    Point::from((
+                        logical.x - bounding_rect.loc.x,
+                        logical.y - bounding_rect.loc.y,
+                    )),
+                    Size::from((logical.width as i32, logical.height as i32)),
+                ),
+                scale: logical.scale as f32,
+                mapping_id: Some(output.name.clone()),
+            })
+        })
+        .collect()
+}
+
 /// Computes the extent of the logical outputs in the IPC output map.
 pub fn global_bounding_rectangle_ipc(
     ipc_outputs: &IpcOutputMap,
