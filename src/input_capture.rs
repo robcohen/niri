@@ -14,6 +14,7 @@ use std::io;
 use std::time::Instant;
 
 use calloop::{PostAction, RegistrationToken};
+use enumflags2::BitFlag;
 use reis::calloop::EisRequestSourceEvent;
 use reis::ei::handshake::ContextType;
 use reis::eis::device::DeviceType;
@@ -28,7 +29,10 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 use zbus::object_server::SignalEmitter;
 
 use crate::backend::IpcOutputMap;
-use crate::dbus::mutter_input_capture::{InputCaptureDBusToCalloop, Session as DbusSession};
+use crate::dbus::mutter_input_capture::{
+    InputCaptureDBusToCalloop, Session as DbusSession, CAPABILITY_KEYBOARD, CAPABILITY_POINTER,
+    SUPPORTED_CAPABILITIES,
+};
 use crate::input::dbus_remote_desktop_backend::{
     RdAbsolutePosition, RdEventAdapter, RdInputBackend, RdPointerMotionAbsoluteEvent,
     UnitIntervalPointKind,
@@ -88,6 +92,7 @@ impl CaptureEis {
 
 pub struct InputCaptureSession {
     state: CaptureState,
+    capabilities: u32,
     signal_ctx: SignalEmitter<'static>,
     zones_serial: u32,
     barriers: Vec<PointerBarrier>,
@@ -384,13 +389,14 @@ impl State {
         match msg {
             M::CreateSession {
                 id,
-                capabilities: _,
+                capabilities,
                 signal_ctx,
                 reply,
             } => {
                 let cancel_state = self.compile_input_capture_cancel_state();
                 let sess = InputCaptureSession {
                     state: CaptureState::Init,
+                    capabilities: capabilities & SUPPORTED_CAPABILITIES,
                     signal_ctx,
                     zones_serial: 0,
                     barriers: Vec::new(),
@@ -771,6 +777,18 @@ impl State {
         want_keyboard: bool,
         start_emulating_if_active: bool,
     ) -> Result<(), String> {
+        let Some(session_capabilities) = self
+            .niri
+            .input_capture
+            .sessions
+            .get(&id)
+            .map(|sess| sess.capabilities)
+        else {
+            return Ok(());
+        };
+        let want_pointer = want_pointer && session_capabilities & CAPABILITY_POINTER != 0;
+        let want_keyboard = want_keyboard && session_capabilities & CAPABILITY_KEYBOARD != 0;
+
         let keymap = if want_keyboard {
             self.compile_input_capture_keymap()
         } else {
@@ -903,13 +921,27 @@ impl State {
                     return Ok(PostAction::Remove);
                 }
 
-                let seat = connection.add_seat(
-                    Some("default"),
-                    DeviceCapability::Pointer
+                let Some(session_capabilities) = self
+                    .niri
+                    .input_capture
+                    .sessions
+                    .get(&id)
+                    .map(|sess| sess.capabilities)
+                else {
+                    return Ok(PostAction::Remove);
+                };
+
+                let mut seat_capabilities = DeviceCapability::empty();
+                if session_capabilities & CAPABILITY_KEYBOARD != 0 {
+                    seat_capabilities |= DeviceCapability::Keyboard;
+                }
+                if session_capabilities & CAPABILITY_POINTER != 0 {
+                    seat_capabilities |= DeviceCapability::Pointer
                         | DeviceCapability::Button
-                        | DeviceCapability::Scroll
-                        | DeviceCapability::Keyboard,
-                );
+                        | DeviceCapability::Scroll;
+                }
+
+                let seat = connection.add_seat(Some("default"), seat_capabilities);
                 let _ = connection.flush();
                 let Some(sess) = self.niri.input_capture.sessions.get_mut(&id) else {
                     return Ok(PostAction::Remove);

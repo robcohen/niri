@@ -19,6 +19,11 @@ use crate::utils::InputCaptureSessionId;
 
 pub type GetZonesReply = (u32, Vec<(u32, u32, i32, i32)>);
 
+/// Portal/XML capability bitmask layout.
+pub const CAPABILITY_KEYBOARD: u32 = 1 << 0;
+pub const CAPABILITY_POINTER: u32 = 1 << 1;
+pub const SUPPORTED_CAPABILITIES: u32 = CAPABILITY_KEYBOARD | CAPABILITY_POINTER;
+
 /// Ways the session object can be driven from the compositor thread.
 pub enum InputCaptureDBusToCalloop {
     CreateSession {
@@ -159,10 +164,11 @@ impl InputCapture {
 
     /// Bitmask of supported input capabilities.
     ///
-    /// Portal/XML layout: 1 KEYBOARD, 2 POINTER, 4 TOUCH.
+    /// Portal/XML layout: 1 KEYBOARD, 2 POINTER, 4 TOUCH. Touch is not
+    /// implemented, so only keyboard and pointer are advertised.
     #[zbus(property)]
     async fn supported_capabilities(&self) -> u32 {
-        7
+        SUPPORTED_CAPABILITIES
     }
 }
 
