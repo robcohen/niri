@@ -9,6 +9,8 @@ mod animations;
 mod binds;
 mod floating;
 mod fullscreen;
+#[cfg(feature = "xdp-gnome-remote-desktop")]
+mod input_capture;
 mod layer_shell;
 mod pointer_warping;
 mod remove_output;

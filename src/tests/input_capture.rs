@@ -1,0 +1,324 @@
+use enumflags2::BitFlags;
+use reis::request::DeviceCapability;
+use smithay::utils::Point;
+
+use crate::dbus::mutter_input_capture::{
+    CAPABILITY_KEYBOARD, CAPABILITY_POINTER, SUPPORTED_CAPABILITIES,
+};
+use crate::input_capture::barriers::{
+    barrier_hit, check_barrier, BarrierSide, PointerBarrier, Zone,
+};
+use crate::input_capture::capabilities::{
+    filter_requested_device_capabilities, requested_session_capabilities, seat_capabilities,
+};
+
+fn zone(x: i32, y: i32, width: i32, height: i32) -> Zone {
+    Zone {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn barrier(side: BarrierSide, x1: i32, y1: i32, x2: i32, y2: i32) -> PointerBarrier {
+    PointerBarrier {
+        id: 1,
+        side,
+        x1,
+        y1,
+        x2,
+        y2,
+    }
+}
+
+#[test]
+fn check_barrier_accepts_outer_monitor_edges() {
+    let zones = [zone(0, 0, 100, 100)];
+
+    assert_eq!(check_barrier(&zones, 0, 0, 0, 100), Ok(BarrierSide::Left));
+    assert_eq!(
+        check_barrier(&zones, 100, 0, 100, 100),
+        Ok(BarrierSide::Right)
+    );
+    assert_eq!(check_barrier(&zones, 0, 0, 100, 0), Ok(BarrierSide::Top));
+    assert_eq!(
+        check_barrier(&zones, 0, 100, 100, 100),
+        Ok(BarrierSide::Bottom)
+    );
+}
+
+#[test]
+fn check_barrier_rejects_diagonal() {
+    let zones = [zone(0, 0, 100, 100)];
+
+    assert_eq!(
+        check_barrier(&zones, 10, 10, 20, 20),
+        Err("Barrier coordinates not axis aligned".to_owned())
+    );
+}
+
+#[test]
+fn check_barrier_rejects_singularity() {
+    let zones = [zone(0, 0, 100, 100)];
+
+    assert_eq!(
+        check_barrier(&zones, 0, 0, 0, 0),
+        Err("Barrier cannot be a singularity".to_owned())
+    );
+}
+
+#[test]
+fn check_barrier_rejects_overlap_and_partial_edges() {
+    let zones = [zone(0, 0, 100, 100)];
+
+    assert_eq!(
+        check_barrier(&zones, 50, 0, 50, 100),
+        Err("Line overlaps with monitor region".to_owned())
+    );
+    assert_eq!(
+        check_barrier(&zones, 0, 50, 100, 50),
+        Err("Line overlaps with monitor region".to_owned())
+    );
+    assert_eq!(
+        check_barrier(&zones, 0, -10, 0, 50),
+        Err("Line partially with monitor region".to_owned())
+    );
+}
+
+#[test]
+fn check_barrier_rejects_non_adjacent() {
+    let zones = [zone(0, 0, 100, 100)];
+
+    assert_eq!(
+        check_barrier(&zones, 200, 0, 200, 100),
+        Err("Barrier is not adjacent to any monitor".to_owned())
+    );
+    assert_eq!(
+        check_barrier(&zones, 0, 200, 100, 200),
+        Err("Barrier is not adjacent to any monitor".to_owned())
+    );
+}
+
+#[test]
+fn check_barrier_handles_adjacent_monitors() {
+    let zones = [zone(0, 0, 100, 100), zone(100, 0, 100, 100)];
+
+    // A barrier between two monitors is adjacent to both, which is rejected.
+    assert_eq!(
+        check_barrier(&zones, 100, 0, 100, 100),
+        Err("Adjacent to multiple monitor edges".to_owned())
+    );
+
+    // A point in the shared edge is already covered by the first monitor's left
+    // edge check; only outer edges are valid capture barriers.
+    assert_eq!(check_barrier(&zones, 0, 0, 0, 100), Ok(BarrierSide::Left));
+    assert_eq!(
+        check_barrier(&zones, 200, 0, 200, 100),
+        Ok(BarrierSide::Right)
+    );
+}
+
+#[test]
+fn barrier_hit_left_edge_and_y_range() {
+    let left = barrier(BarrierSide::Left, 0, 10, 0, 30);
+
+    assert!(barrier_hit(
+        &left,
+        Point::from((1.0, 20.0)),
+        Point::from((-0.5, 20.0))
+    ));
+    assert!(barrier_hit(
+        &left,
+        Point::from((0.0, 10.0)),
+        Point::from((-1.0, 10.0))
+    ));
+    assert!(barrier_hit(
+        &left,
+        Point::from((0.0, 30.0)),
+        Point::from((-1.0, 30.0))
+    ));
+    assert!(!barrier_hit(
+        &left,
+        Point::from((1.0, 9.9)),
+        Point::from((-1.0, 9.9))
+    ));
+    assert!(!barrier_hit(
+        &left,
+        Point::from((1.0, 30.1)),
+        Point::from((-1.0, 30.1))
+    ));
+    assert!(!barrier_hit(
+        &left,
+        Point::from((-1.0, 20.0)),
+        Point::from((-2.0, 20.0))
+    ));
+}
+
+#[test]
+fn barrier_hit_right_edge_uses_last_addressable_pixel() {
+    let right = barrier(BarrierSide::Right, 100, 0, 100, 100);
+
+    // Niri clamps the pointer at x = width - 1, one pixel inside the barrier.
+    assert!(barrier_hit(
+        &right,
+        Point::from((99.0, 50.0)),
+        Point::from((100.0, 50.0))
+    ));
+    assert!(barrier_hit(
+        &right,
+        Point::from((98.0, 50.0)),
+        Point::from((100.0, 50.0))
+    ));
+    assert!(!barrier_hit(
+        &right,
+        Point::from((99.5, 50.0)),
+        Point::from((100.0, 50.0))
+    ));
+    assert!(!barrier_hit(
+        &right,
+        Point::from((100.0, 50.0)),
+        Point::from((101.0, 50.0))
+    ));
+    assert!(!barrier_hit(
+        &right,
+        Point::from((99.0, 100.1)),
+        Point::from((101.0, 100.1))
+    ));
+}
+
+#[test]
+fn barrier_hit_top_and_bottom_edges() {
+    let top = barrier(BarrierSide::Top, 10, 0, 30, 0);
+    let bottom = barrier(BarrierSide::Bottom, 10, 100, 30, 100);
+
+    assert!(barrier_hit(
+        &top,
+        Point::from((20.0, 1.0)),
+        Point::from((20.0, -0.5))
+    ));
+    assert!(barrier_hit(
+        &top,
+        Point::from((10.0, 0.0)),
+        Point::from((10.0, -1.0))
+    ));
+    assert!(barrier_hit(
+        &top,
+        Point::from((30.0, 0.0)),
+        Point::from((30.0, -1.0))
+    ));
+    assert!(!barrier_hit(
+        &top,
+        Point::from((9.9, 1.0)),
+        Point::from((9.9, -1.0))
+    ));
+    assert!(!barrier_hit(
+        &top,
+        Point::from((30.1, 1.0)),
+        Point::from((30.1, -1.0))
+    ));
+
+    assert!(barrier_hit(
+        &bottom,
+        Point::from((20.0, 99.0)),
+        Point::from((20.0, 100.0))
+    ));
+    assert!(barrier_hit(
+        &bottom,
+        Point::from((20.0, 98.0)),
+        Point::from((20.0, 100.0))
+    ));
+    assert!(!barrier_hit(
+        &bottom,
+        Point::from((20.0, 99.5)),
+        Point::from((20.0, 100.0))
+    ));
+}
+
+#[test]
+fn supported_capabilities_are_keyboard_and_pointer() {
+    assert_eq!(CAPABILITY_KEYBOARD, 1);
+    assert_eq!(CAPABILITY_POINTER, 2);
+    assert_eq!(SUPPORTED_CAPABILITIES, 3);
+    assert_eq!(
+        SUPPORTED_CAPABILITIES,
+        CAPABILITY_KEYBOARD | CAPABILITY_POINTER
+    );
+}
+
+#[test]
+fn requested_session_capabilities_intersect_supported() {
+    assert_eq!(requested_session_capabilities(0), 0);
+    assert_eq!(
+        requested_session_capabilities(CAPABILITY_KEYBOARD),
+        CAPABILITY_KEYBOARD
+    );
+    assert_eq!(
+        requested_session_capabilities(CAPABILITY_POINTER),
+        CAPABILITY_POINTER
+    );
+    assert_eq!(
+        requested_session_capabilities(CAPABILITY_KEYBOARD | CAPABILITY_POINTER),
+        SUPPORTED_CAPABILITIES
+    );
+    // 4 is touch, which niri does not implement.
+    assert_eq!(requested_session_capabilities(4), 0);
+    assert_eq!(requested_session_capabilities(7), SUPPORTED_CAPABILITIES);
+    assert_eq!(
+        requested_session_capabilities(u32::MAX),
+        SUPPORTED_CAPABILITIES
+    );
+}
+
+#[test]
+fn seat_capabilities_match_session_mask() {
+    assert_eq!(seat_capabilities(0), BitFlags::empty());
+    assert_eq!(
+        seat_capabilities(CAPABILITY_KEYBOARD),
+        BitFlags::from(DeviceCapability::Keyboard)
+    );
+
+    let pointer = seat_capabilities(CAPABILITY_POINTER);
+    assert!(pointer.contains(DeviceCapability::Pointer));
+    assert!(pointer.contains(DeviceCapability::Button));
+    assert!(pointer.contains(DeviceCapability::Scroll));
+    assert!(!pointer.contains(DeviceCapability::Keyboard));
+
+    let both = seat_capabilities(SUPPORTED_CAPABILITIES);
+    assert!(both.contains(DeviceCapability::Keyboard));
+    assert!(both.contains(DeviceCapability::Pointer));
+    assert!(both.contains(DeviceCapability::Button));
+    assert!(both.contains(DeviceCapability::Scroll));
+}
+
+#[test]
+fn keyboard_only_session_drops_pointer_requests() {
+    assert_eq!(
+        filter_requested_device_capabilities(true, true, CAPABILITY_KEYBOARD),
+        (false, true)
+    );
+    assert_eq!(
+        filter_requested_device_capabilities(true, false, CAPABILITY_KEYBOARD),
+        (false, false)
+    );
+}
+
+#[test]
+fn pointer_only_session_drops_keyboard_requests() {
+    assert_eq!(
+        filter_requested_device_capabilities(true, true, CAPABILITY_POINTER),
+        (true, false)
+    );
+    assert_eq!(
+        filter_requested_device_capabilities(false, true, CAPABILITY_POINTER),
+        (false, false)
+    );
+}
+
+#[test]
+fn empty_session_capabilities_drop_all_requests() {
+    assert_eq!(
+        filter_requested_device_capabilities(true, true, 0),
+        (false, false)
+    );
+}
