@@ -100,6 +100,33 @@ impl Display for CastStreamId {
     }
 }
 
+/// Unique ID for an input capture session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InputCaptureSessionId(u64);
+
+impl InputCaptureSessionId {
+    pub fn next() -> Self {
+        static COUNTER: IdCounter = IdCounter::new();
+        Self(COUNTER.next())
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Display for InputCaptureSessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<u64> for InputCaptureSessionId {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
 /// Unique ID for a remote desktop session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RemoteDesktopSessionId(u64);

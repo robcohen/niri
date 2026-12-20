@@ -33,6 +33,7 @@
           withDbus ? true,
           withSystemd ? true,
           withScreencastSupport ? true,
+          withRemoteDesktop ? true,
           withDinit ? false,
         }:
 
@@ -88,7 +89,7 @@
               pango
               wayland
             ]
-            ++ lib.optional (withDbus || withScreencastSupport || withSystemd) dbus
+            ++ lib.optional (withDbus || withScreencastSupport || withRemoteDesktop || withSystemd) dbus
             ++ lib.optional withScreencastSupport pipewire
             # Also includes libudev
             ++ lib.optional withSystemd systemd;
@@ -97,6 +98,7 @@
             lib.optional withDbus "dbus"
             ++ lib.optional withDinit "dinit"
             ++ lib.optional withScreencastSupport "xdp-gnome-screencast"
+            ++ lib.optional withRemoteDesktop "xdp-gnome-remote-desktop"
             ++ lib.optional withSystemd "systemd";
           buildNoDefaultFeatures = true;
 

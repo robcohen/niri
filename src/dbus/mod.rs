@@ -24,7 +24,11 @@ pub mod mutter_screen_cast;
 use mutter_screen_cast::ScreenCast;
 
 #[cfg(feature = "xdp-gnome-remote-desktop")]
+pub mod mutter_input_capture;
+#[cfg(feature = "xdp-gnome-remote-desktop")]
 pub mod mutter_remote_desktop;
+#[cfg(feature = "xdp-gnome-remote-desktop")]
+use mutter_input_capture::InputCapture;
 #[cfg(feature = "xdp-gnome-remote-desktop")]
 use mutter_remote_desktop::RemoteDesktop;
 
@@ -52,6 +56,8 @@ pub struct DBusServers {
     pub conn_a11y_manager: Option<Connection>,
     #[cfg(feature = "xdp-gnome-remote-desktop")]
     pub conn_remote_desktop: Option<Connection>,
+    #[cfg(feature = "xdp-gnome-remote-desktop")]
+    pub conn_input_capture: Option<Connection>,
 }
 
 impl DBusServers {
@@ -165,6 +171,23 @@ impl DBusServers {
                     shared: remote_desktop_shared.clone(),
                 };
                 dbus.conn_remote_desktop = try_start(remote_desktop, is_session_instance);
+            }
+
+            #[cfg(feature = "xdp-gnome-remote-desktop")]
+            {
+                let (to_niri, from_input_capture) = calloop::channel::channel();
+                niri.event_loop
+                    .insert_source(from_input_capture, {
+                        move |event, _, state| match event {
+                            calloop::channel::Event::Msg(msg) => {
+                                state.on_input_capture_msg_from_dbus(msg)
+                            }
+                            calloop::channel::Event::Closed => (),
+                        }
+                    })
+                    .unwrap();
+                let input_capture = InputCapture::new(to_niri);
+                dbus.conn_input_capture = try_start(input_capture, is_session_instance);
             }
 
             #[cfg(feature = "xdp-gnome-screencast")]

@@ -185,8 +185,14 @@ impl State {
     {
         let _span = tracy_client::span!("process_input_event");
 
-        // Make sure some logic like workspace clean-up has a chance to run before doing actions.
         self.niri.advance_animations();
+
+        #[cfg(feature = "xdp-gnome-remote-desktop")]
+        if self.try_process_input_capture_event(&event) {
+            return;
+        }
+
+        // Make sure some logic like workspace clean-up has a chance to run before doing actions.
 
         if self.niri.monitors_active {
             // Notify the idle-notifier of activity.
@@ -3119,6 +3125,11 @@ impl State {
         // We have an output, so we can compute the new location and focus.
         let mut new_pos = pos + event.delta();
 
+        #[cfg(feature = "xdp-gnome-remote-desktop")]
+        if self.try_input_capture_barrier_hit(pos, new_pos) {
+            return;
+        }
+
         // We received an event for the regular pointer, so show it now.
         self.niri.pointer_visibility = PointerVisibility::Visible;
         self.niri.tablet_cursor_location = None;
@@ -3367,6 +3378,14 @@ impl State {
         }) else {
             return;
         };
+
+        #[cfg(feature = "xdp-gnome-remote-desktop")]
+        {
+            let old = self.niri.seat.get_pointer().unwrap().current_location();
+            if self.try_input_capture_barrier_hit(old, pos) {
+                return;
+            }
+        }
 
         let serial = SERIAL_COUNTER.next_serial();
 

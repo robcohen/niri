@@ -83,6 +83,7 @@ fn ei_regions(ipc_outputs: &IpcOutputMap) -> Vec<EiRegion> {
 
 impl State {
     pub fn on_ipc_outputs_changed_remote_desktop(&mut self) {
+        self.on_ipc_outputs_changed_input_capture();
         let regions = {
             let ipc_outputs = self.backend.ipc_outputs();
             let ipc_outputs = ipc_outputs.lock().unwrap();
