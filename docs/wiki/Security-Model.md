@@ -28,6 +28,8 @@ Anything with access to niri's [IPC](./IPC.md) socket can, among other things:
 Anything with access to niri's D-Bus interfaces can, among other things:
 
 - Record the user's screen via the screencast interface.
+- Record the user's screen and emulate input via the remote desktop interface.
+- Capture and emulate input via the input capture interface.
 - Fully listen to and emulate input from the user's keyboard via the accessibility interface.
 
 Also, while niri doesn't directly integrate Xwayland, it's worth reminding that anything with access to the X11 `$DISPLAY` (which comes both as a socket file on disk **and** as an abstract socket in the network namespace) can intercept and emulate all input and record the contents of any X11 windows on the same `$DISPLAY` (but not Wayland windows).
