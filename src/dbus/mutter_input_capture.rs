@@ -199,13 +199,7 @@ pub struct Session {
 
 impl Session {
     fn check_peer(&self, hdr: &Header<'_>) -> fdo::Result<()> {
-        let Some(sender) = hdr.sender() else {
-            return Err(fdo::Error::Failed("no sender".to_owned()));
-        };
-        let sender = sender.to_string();
-        if self.peer.as_deref() != Some(sender.as_str()) {
-            return Err(fdo::Error::AccessDenied("Permission denied".to_owned()));
-        }
+        super::check_peer(self.peer.as_deref(), hdr)?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(fdo::Error::Failed("Session is closed".to_owned()));
         }

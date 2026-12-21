@@ -37,6 +37,29 @@ use self::gnome_shell_introspect::Introspect;
 use self::mutter_display_config::DisplayConfig;
 use self::mutter_service_channel::ServiceChannel;
 
+/// Whether a D-Bus method caller is the owner of a session object.
+#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
+pub(crate) fn peer_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
+    matches!((expected, actual), (Some(expected), Some(actual)) if expected == actual)
+}
+
+/// Rejects D-Bus method calls from any peer other than the session owner.
+#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
+pub(crate) fn check_peer(
+    expected_peer: Option<&str>,
+    hdr: &zbus::message::Header<'_>,
+) -> fdo::Result<()> {
+    let sender = hdr.sender();
+    let actual = sender.as_ref().map(|sender| sender.as_str());
+    if actual.is_none() {
+        return Err(fdo::Error::Failed("no sender".to_owned()));
+    }
+    if !peer_matches(expected_peer, actual) {
+        return Err(fdo::Error::AccessDenied("Permission denied".to_owned()));
+    }
+    Ok(())
+}
+
 trait Start: Interface {
     fn start(self, monitor: bool) -> anyhow::Result<zbus::blocking::Connection>;
 }
@@ -345,6 +368,7 @@ async fn monitor_name(
     Ok(())
 }
 
+#[cfg(feature = "xdp-gnome-remote-desktop")]
 pub(crate) fn spawn_peer_disappearance_monitor<F>(
     conn: &zbus::Connection,
     mut on_disappeared: F,

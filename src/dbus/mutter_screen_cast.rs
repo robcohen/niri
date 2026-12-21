@@ -134,6 +134,7 @@ impl ScreenCast {
 
         let session = Session {
             id: session_id,
+            peer: sender,
             ipc_outputs: self.ipc_outputs.clone(),
             streams: Arc::new(Mutex::new(vec![])),
             to_niri: self.to_niri.clone(),
@@ -214,6 +215,7 @@ impl Start for ScreenCast {
 
 pub struct Session {
     id: CastSessionId,
+    peer: Option<String>,
     pub ipc_outputs: Arc<StdMutex<IpcOutputMap>>,
     to_niri: calloop::channel::Sender<ScreenCastToNiri>,
     #[allow(clippy::type_complexity)]
@@ -259,7 +261,8 @@ struct RecordWindowProperties {
 impl Session {
     /// Starts the streams of this screencast session.
     #[zbus(name = "Start")]
-    async fn start_dbus(&self) -> fdo::Result<()> {
+    async fn start_dbus(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<()> {
+        self.check_peer(&hdr)?;
         debug!("start");
 
         #[cfg(feature = "xdp-gnome-remote-desktop")]
@@ -276,9 +279,11 @@ impl Session {
     #[zbus(name = "Stop")]
     async fn stop_dbus(
         &mut self,
+        #[zbus(header)] hdr: Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(signal_context)] ctxt: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
+        self.check_peer(&hdr)?;
         debug!("stop");
 
         #[cfg(feature = "xdp-gnome-remote-desktop")]
@@ -298,10 +303,12 @@ impl Session {
     /// utilizes it.
     async fn record_monitor(
         &mut self,
+        #[zbus(header)] hdr: Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
         connector: &str,
         properties: RecordMonitorProperties,
     ) -> fdo::Result<OwnedObjectPath> {
+        self.check_peer(&hdr)?;
         debug!(connector, ?properties, "record_monitor");
 
         let output = {
@@ -334,9 +341,11 @@ impl Session {
     /// Creates a [`Stream`] that records a window.
     async fn record_window(
         &mut self,
+        #[zbus(header)] hdr: Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
         properties: RecordWindowProperties,
     ) -> fdo::Result<OwnedObjectPath> {
+        self.check_peer(&hdr)?;
         debug!(?properties, "record_window");
 
         let target = StreamTarget::Window {
@@ -353,6 +362,10 @@ impl Session {
 }
 
 impl Session {
+    fn check_peer(&self, hdr: &Header<'_>) -> fdo::Result<()> {
+        super::check_peer(self.peer.as_deref(), hdr)
+    }
+
     pub async fn start(&self) {
         for iface in &*self.streams.lock().await {
             iface.get().await.start(iface.signal_emitter().clone());
@@ -445,6 +458,7 @@ impl Session {
         let stream = Stream {
             id: stream_id,
             session_id: self.id,
+            peer: self.peer.clone(),
             target,
             cursor_mode,
             was_started: Arc::new(AtomicBool::new(false)),
@@ -486,6 +500,7 @@ impl Drop for Session {
 pub struct Stream {
     id: CastStreamId,
     session_id: CastSessionId,
+    peer: Option<String>,
     target: StreamTarget,
     cursor_mode: CursorMode,
     was_started: Arc<AtomicBool>,
@@ -586,7 +601,12 @@ impl Stream {
 
     /// Starts this stream of an already started session.
     #[zbus(name = "Start")]
-    async fn start_dbus(&self, #[zbus(signal_context)] ctxt: SignalEmitter<'_>) -> fdo::Result<()> {
+    async fn start_dbus(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(signal_context)] ctxt: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        self.check_peer(&hdr)?;
         debug!("start");
 
         self.start(ctxt.to_owned());
@@ -595,6 +615,10 @@ impl Stream {
 }
 
 impl Stream {
+    fn check_peer(&self, hdr: &Header<'_>) -> fdo::Result<()> {
+        super::check_peer(self.peer.as_deref(), hdr)
+    }
+
     /// Starts this stream.
     fn start(&self, ctxt: SignalEmitter<'static>) {
         if self.was_started.load(Ordering::SeqCst) {

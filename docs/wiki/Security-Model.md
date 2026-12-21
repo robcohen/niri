@@ -32,6 +32,10 @@ Anything with access to niri's D-Bus interfaces can, among other things:
 - Capture input via the input capture interface (the client receives input; it cannot emulate it).
 - Fully listen to and emulate input from the user's keyboard via the accessibility interface.
 
+Screen cast, remote desktop, and input capture session objects only accept method calls from the D-Bus peer that created them.
+Other peers receive `AccessDenied`, and a session is torn down when its owning peer disappears.
+Input capture is also deactivated when the session locks or the EIS receiver disconnects.
+
 An active input capture session can be cancelled with `Super+Shift+Escape`.
 
 Also, while niri doesn't directly integrate Xwayland, it's worth reminding that anything with access to the X11 `$DISPLAY` (which comes both as a socket file on disk **and** as an abstract socket in the network namespace) can intercept and emulate all input and record the contents of any X11 windows on the same `$DISPLAY` (but not Wayland windows).

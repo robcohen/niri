@@ -83,6 +83,7 @@ impl State {
                     keymap,
                     eis: None,
                     eis_token: None,
+                    eis_flush_retry: None,
                 };
                 self.niri.input_capture.sessions.insert(id, sess);
                 let _ = reply.send_blocking(Ok(()));
@@ -317,6 +318,7 @@ impl State {
         if state == CaptureState::Init {
             return;
         }
+        debug!("disable_input_capture_session {id:?} state={state:?} emit={emit}");
 
         if state == CaptureState::Activated {
             self.deactivate_input_capture_session(id);
@@ -333,7 +335,6 @@ impl State {
                 if let Some(device) = eis.keyboard.take() {
                     device.remove();
                 }
-                eis.flush();
             }
             // Deliberately keep `sess.barriers`: Mutter clears them when disabling, but
             // Deskflow's handleDisabled re-enables the session without re-adding its
@@ -344,6 +345,7 @@ impl State {
             sess.state = CaptureState::Init;
             sess.signal_ctx.clone()
         };
+        self.flush_input_capture_eis(id);
         if self.niri.input_capture.active_session == Some(id) {
             self.niri.input_capture.active_session = None;
         }
@@ -394,7 +396,6 @@ impl State {
                         device.frame(eis.now_us());
                     }
                 }
-                eis.flush();
             }
             if let Some(eis) = sess.eis.as_ref() {
                 if let Some(device) = &eis.pointer {
@@ -403,7 +404,6 @@ impl State {
                 if let Some(device) = &eis.keyboard {
                     device.stop_emulating();
                 }
-                eis.flush();
             }
             sess.cancel_state = sess
                 .keymap
@@ -411,6 +411,7 @@ impl State {
                 .map(|keymap| keymap.state_with_mods(live_mods));
             (sess.signal_ctx.clone(), sess.activation_id)
         };
+        self.flush_input_capture_eis(id);
 
         if self.niri.input_capture.active_session == Some(id) {
             self.niri.input_capture.active_session = None;
@@ -474,13 +475,13 @@ impl State {
                 if let Some(device) = &eis.keyboard {
                     device.start_emulating(activation_id);
                 }
-                eis.flush();
             }
             true
         };
         if !activated {
             return false;
         }
+        self.flush_input_capture_eis(id);
         self.input_capture_send_modifiers(id);
 
         self.niri.input_capture.active_session = Some(id);
@@ -491,25 +492,24 @@ impl State {
     }
 
     fn can_activate_input_capture(&self) -> bool {
-        if self.niri.is_locked() || self.niri.input_capture.active_session.is_some() {
-            return false;
-        }
-        if !self.niri.input_capture.pressed_keys.is_empty()
-            || !self.niri.input_capture.pressed_buttons.is_empty()
-        {
-            return false;
-        }
-        if let Some(pointer) = self.niri.seat.get_pointer() {
-            if pointer.is_grabbed() {
-                return false;
-            }
-        }
-        if let Some(keyboard) = self.niri.seat.get_keyboard() {
-            if keyboard.is_grabbed() {
-                return false;
-            }
-        }
-        true
+        let pointer_grabbed = self
+            .niri
+            .seat
+            .get_pointer()
+            .is_some_and(|pointer| pointer.is_grabbed());
+        let keyboard_grabbed = self
+            .niri
+            .seat
+            .get_keyboard()
+            .is_some_and(|keyboard| keyboard.is_grabbed());
+        can_activate_input_capture_state(
+            self.niri.is_locked(),
+            self.niri.input_capture.active_session.is_some(),
+            !self.niri.input_capture.pressed_keys.is_empty(),
+            !self.niri.input_capture.pressed_buttons.is_empty(),
+            pointer_grabbed,
+            keyboard_grabbed,
+        )
     }
 
     fn release_input_capture_session(
@@ -522,6 +522,10 @@ impl State {
             None => return Err(zbus::fdo::Error::Failed("Unknown session".to_owned())),
         };
         if state != CaptureState::Activated {
+            debug!(
+                "release_input_capture_session {id:?} rejected in state={state:?} active={:?}",
+                self.niri.input_capture.active_session
+            );
             return Err(zbus::fdo::Error::AccessDenied(
                 "Capture not active".to_owned(),
             ));
@@ -540,6 +544,9 @@ impl State {
             return;
         };
         if let Some(token) = sess.eis_token.take() {
+            self.niri.event_loop.remove(token);
+        }
+        if let Some(token) = sess.eis_flush_retry.take() {
             self.niri.event_loop.remove(token);
         }
         sess.eis = None;
@@ -721,9 +728,11 @@ impl State {
             .sessions
             .get(&id)
             .map(|sess| {
-                sess.cancel_requested
-                    && sess.keys_pressed.is_empty()
-                    && sess.pointer_buttons_pressed.is_empty()
+                should_disable_cancelled_input_capture(
+                    sess.cancel_requested,
+                    sess.keys_pressed.is_empty(),
+                    sess.pointer_buttons_pressed.is_empty(),
+                )
             })
             .unwrap_or(false);
         if should_disable {
@@ -794,4 +803,33 @@ impl State {
             self.disable_input_capture_session(id, true);
         }
     }
+}
+
+/// Whether an input capture session may be activated right now.
+///
+/// Capture steals input from the compositor, so it must not start while the session is locked,
+/// another session is active, a key or button is physically held, or a grab is in progress.
+pub(crate) fn can_activate_input_capture_state(
+    locked: bool,
+    active_session: bool,
+    pressed_key: bool,
+    pressed_button: bool,
+    pointer_grabbed: bool,
+    keyboard_grabbed: bool,
+) -> bool {
+    !(locked
+        || active_session
+        || pressed_key
+        || pressed_button
+        || pointer_grabbed
+        || keyboard_grabbed)
+}
+
+/// Whether the cancel chord was pressed and all keys/buttons have now been released.
+pub(crate) fn should_disable_cancelled_input_capture(
+    cancel_requested: bool,
+    keys_released: bool,
+    buttons_released: bool,
+) -> bool {
+    cancel_requested && keys_released && buttons_released
 }

@@ -54,6 +54,11 @@ mod eis;
 mod keymap;
 mod session;
 
+#[cfg(test)]
+pub(crate) use session::{
+    can_activate_input_capture_state, should_disable_cancelled_input_capture,
+};
+
 #[derive(Default)]
 pub struct InputCaptureState {
     pub sessions: HashMap<InputCaptureSessionId, InputCaptureSession>,
@@ -88,4 +93,5 @@ pub struct InputCaptureSession {
     keymap: Option<CompiledKeymap>,
     eis: Option<CaptureEis>,
     eis_token: Option<RegistrationToken>,
+    eis_flush_retry: Option<RegistrationToken>,
 }

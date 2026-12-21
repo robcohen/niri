@@ -2,12 +2,17 @@ use enumflags2::BitFlags;
 use reis::request::DeviceCapability;
 use smithay::utils::Point;
 
+#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
+use crate::dbus::peer_matches;
 use crate::input_capture::barriers::{
     barrier_hit, check_barrier, BarrierSide, PointerBarrier, Zone,
 };
 use crate::input_capture::capabilities::{
     filter_requested_device_capabilities, requested_session_capabilities, seat_capabilities,
     CAPABILITY_KEYBOARD, CAPABILITY_POINTER, SUPPORTED_CAPABILITIES,
+};
+use crate::input_capture::{
+    can_activate_input_capture_state, should_disable_cancelled_input_capture,
 };
 
 fn zone(x: i32, y: i32, width: i32, height: i32) -> Zone {
@@ -345,4 +350,49 @@ fn empty_session_capabilities_drop_all_requests() {
         filter_requested_device_capabilities(true, true, 0),
         (false, false)
     );
+}
+
+#[test]
+fn activation_is_allowed_only_without_blockers() {
+    assert!(can_activate_input_capture_state(
+        false, false, false, false, false, false
+    ));
+
+    for blockers in 0u8..64 {
+        let locked = blockers & 1 != 0;
+        let active_session = blockers & 2 != 0;
+        let pressed_key = blockers & 4 != 0;
+        let pressed_button = blockers & 8 != 0;
+        let pointer_grabbed = blockers & 16 != 0;
+        let keyboard_grabbed = blockers & 32 != 0;
+        assert_eq!(
+            can_activate_input_capture_state(
+                locked,
+                active_session,
+                pressed_key,
+                pressed_button,
+                pointer_grabbed,
+                keyboard_grabbed,
+            ),
+            blockers == 0
+        );
+    }
+}
+
+#[test]
+fn cancelled_capture_disables_only_after_input_release() {
+    assert!(!should_disable_cancelled_input_capture(false, true, true));
+    assert!(!should_disable_cancelled_input_capture(true, false, true));
+    assert!(!should_disable_cancelled_input_capture(true, true, false));
+    assert!(should_disable_cancelled_input_capture(true, true, true));
+}
+
+#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
+#[test]
+fn peer_matching_requires_exact_session_owner() {
+    assert!(peer_matches(Some(":1.42"), Some(":1.42")));
+    assert!(!peer_matches(Some(":1.42"), Some(":1.43")));
+    assert!(!peer_matches(Some(":1.42"), None));
+    assert!(!peer_matches(None, Some(":1.42")));
+    assert!(!peer_matches(None, None));
 }

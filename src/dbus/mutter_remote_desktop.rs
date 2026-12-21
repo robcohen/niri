@@ -220,15 +220,10 @@ pub(crate) struct Session {
 
 impl Session {
     fn check_peer(&self, hdr: &Header<'_>) -> fdo::Result<()> {
-        let Some(sender) = hdr.sender() else {
-            return Err(fdo::Error::Failed("no sender".to_owned()));
-        };
-        if self.peer.as_deref() != Some(sender.as_str()) {
-            return Err(fdo::Error::AccessDenied("Permission denied".to_owned()));
-        }
-        Ok(())
+        super::check_peer(self.peer.as_deref(), hdr)
     }
 
+    #[cfg(feature = "xdp-gnome-screencast")]
     pub(crate) fn peer(&self) -> Option<&str> {
         self.peer.as_deref()
     }
