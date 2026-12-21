@@ -32,9 +32,11 @@ Anything with access to niri's D-Bus interfaces can, among other things:
 - Capture input via the input capture interface (the client receives input; it cannot emulate it).
 - Fully listen to and emulate input from the user's keyboard via the accessibility interface.
 
-Screen cast, remote desktop, and input capture session objects only accept method calls from the D-Bus peer that created them.
-Other peers receive `AccessDenied`, and a session is torn down when its owning peer disappears.
-Input capture is also deactivated when the session locks or the EIS receiver disconnects.
+Screen cast, remote desktop, and input capture session and stream objects only accept method calls and property reads from the D-Bus peer that created them.
+Calls from other peers receive `AccessDenied`; calls without a sender receive `Failed`.
+A session is torn down when its owning D-Bus connection disappears.
+This peer check isolates sessions from each other, but it is not an authorization boundary: any process with access to the user's session bus can still create its own screencast, remote desktop, or input capture session.
+Input capture is also deactivated when the session locks or the EIS receiver disconnects, and an EIS receiver that remains backpressured for too long is disconnected.
 
 An active input capture session can be cancelled with `Super+Shift+Escape`.
 

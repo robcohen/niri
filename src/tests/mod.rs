@@ -7,6 +7,8 @@ mod test_input_backend;
 
 mod animations;
 mod binds;
+#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
+mod dbus;
 mod floating;
 mod fullscreen;
 #[cfg(feature = "xdp-gnome-remote-desktop")]

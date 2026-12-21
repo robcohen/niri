@@ -279,6 +279,11 @@ impl State {
                     "Failed to enable input capture: {err}"
                 )));
             }
+            if !self.flush_input_capture_eis_checked(id) {
+                return Err(zbus::fdo::Error::Failed(
+                    "Failed to enable input capture: EIS connection failed".to_owned(),
+                ));
+            }
         }
 
         let cancel_state = self
@@ -318,10 +323,18 @@ impl State {
         if state == CaptureState::Init {
             return;
         }
-        debug!("disable_input_capture_session {id:?} state={state:?} emit={emit}");
-
         if state == CaptureState::Activated {
             self.deactivate_input_capture_session(id);
+        }
+        // Deactivation can disable the session if the EIS flush fails.
+        if !self
+            .niri
+            .input_capture
+            .sessions
+            .get(&id)
+            .is_some_and(|sess| sess.state != CaptureState::Init)
+        {
+            return;
         }
 
         let signal_ctx = {
@@ -411,20 +424,22 @@ impl State {
                 .map(|keymap| keymap.state_with_mods(live_mods));
             (sess.signal_ctx.clone(), sess.activation_id)
         };
-        self.flush_input_capture_eis(id);
+        let flushed = self.flush_input_capture_eis_checked(id);
 
         if self.niri.input_capture.active_session == Some(id) {
             self.niri.input_capture.active_session = None;
         }
         self.niri.input_capture.last_absolute_location = None;
-        self.niri.pointer_visibility = crate::niri::PointerVisibility::Visible;
-        self.niri.queue_redraw_all();
+        if flushed {
+            self.niri.pointer_visibility = crate::niri::PointerVisibility::Visible;
+            self.niri.queue_redraw_all();
 
-        async_io::block_on(async {
-            if let Err(err) = DbusSession::deactivated(&signal_ctx, activation_id).await {
-                warn!("error emitting input capture Deactivated: {err:?}");
-            }
-        });
+            async_io::block_on(async {
+                if let Err(err) = DbusSession::deactivated(&signal_ctx, activation_id).await {
+                    warn!("error emitting input capture Deactivated: {err:?}");
+                }
+            });
+        }
     }
 
     fn activate_input_capture_session(
@@ -481,7 +496,9 @@ impl State {
         if !activated {
             return false;
         }
-        self.flush_input_capture_eis(id);
+        if !self.flush_input_capture_eis_checked(id) {
+            return false;
+        }
         self.input_capture_send_modifiers(id);
 
         self.niri.input_capture.active_session = Some(id);
@@ -522,10 +539,6 @@ impl State {
             None => return Err(zbus::fdo::Error::Failed("Unknown session".to_owned())),
         };
         if state != CaptureState::Activated {
-            debug!(
-                "release_input_capture_session {id:?} rejected in state={state:?} active={:?}",
-                self.niri.input_capture.active_session
-            );
             return Err(zbus::fdo::Error::AccessDenied(
                 "Capture not active".to_owned(),
             ));

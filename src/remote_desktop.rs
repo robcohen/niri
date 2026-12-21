@@ -171,14 +171,8 @@ impl State {
                 else {
                     return;
                 };
-                if iface.get().await.active {
-                    let ctxt = iface.signal_emitter().clone();
-                    iface.get_mut().await.stop(&server, &ctxt).await;
-                } else {
-                    let _ = server
-                        .remove::<crate::dbus::mutter_remote_desktop::Session, _>(path.as_str())
-                        .await;
-                }
+                let ctxt = iface.signal_emitter().clone();
+                iface.get_mut().await.stop(&server, &ctxt).await;
             });
         }
     }

@@ -1,7 +1,7 @@
 //! EIS transport for InputCapture sessions.
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::PostAction;
@@ -17,13 +17,42 @@ use crate::input_capture::CaptureState;
 use crate::niri::State;
 use crate::utils::{ei_regions, get_monotonic_time, InputCaptureSessionId};
 
+pub(crate) const EIS_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tracks how long an EIS connection has continuously been unable to flush.
+#[derive(Debug, Default)]
+pub(crate) struct BackpressureTracker {
+    since: Option<Instant>,
+}
+
+impl BackpressureTracker {
+    /// Records a `WouldBlock` flush result and returns whether the connection has been
+    /// continuously backpressured for at least [`EIS_BACKPRESSURE_TIMEOUT`].
+    pub(crate) fn note_would_block(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        now.saturating_duration_since(since) >= EIS_BACKPRESSURE_TIMEOUT
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.since = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EisFlushOutcome {
+    Flushed,
+    WouldBlock,
+    Failed,
+}
+
 pub(super) struct CaptureEis {
     pub(super) connection: Connection,
     pub(super) seat: Seat,
     pub(super) pointer: Option<Device>,
     pub(super) keyboard: Option<Device>,
-    /// Whether the last flush stopped on a full socket and still has buffered bytes.
+    /// Whether the last flush stopped on a full socket; used to log backpressure only once.
     pub(super) flush_pending: bool,
+    backpressure: BackpressureTracker,
 }
 
 impl CaptureEis {
@@ -31,27 +60,38 @@ impl CaptureEis {
         get_monotonic_time().as_micros() as u64
     }
 
-    /// Flushes buffered EIS messages, returning `true` when the socket is
-    /// backpressured and a retry was scheduled.
-    pub(super) fn flush(&mut self) -> bool {
+    /// Flushes buffered EIS messages.
+    pub(super) fn flush(&mut self) -> EisFlushOutcome {
         loop {
             match self.connection.flush() {
                 Ok(()) => {
                     self.flush_pending = false;
-                    return false;
+                    self.backpressure.reset();
+                    return EisFlushOutcome::Flushed;
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let timed_out = self.backpressure.note_would_block(Instant::now());
+                    if timed_out {
+                        warn!(
+                            "input capture EIS receiver remained backpressured for {:?}; \
+                             closing the EIS connection",
+                            EIS_BACKPRESSURE_TIMEOUT
+                        );
+                        self.flush_pending = false;
+                        return EisFlushOutcome::Failed;
+                    }
                     if !self.flush_pending {
                         debug!("input capture EIS socket is backpressured; retrying flush");
                     }
                     self.flush_pending = true;
-                    return true;
+                    return EisFlushOutcome::WouldBlock;
                 }
                 Err(err) => {
                     warn!("error flushing input capture EIS connection: {err:?}");
                     self.flush_pending = false;
-                    return false;
+                    self.backpressure.reset();
+                    return EisFlushOutcome::Failed;
                 }
             }
         }
@@ -163,7 +203,6 @@ impl State {
                 device.start_emulating(activation_id);
             }
         }
-        self.flush_input_capture_eis(id);
         Ok(())
     }
 
@@ -209,7 +248,7 @@ impl State {
             Ok(event) => event,
             Err(err) => {
                 warn!("error in input capture EIS connection: {err:?}");
-                self.clear_input_capture_eis_session(id, true);
+                self.clear_input_capture_eis_session(id, true, false);
                 return Ok(PostAction::Remove);
             }
         };
@@ -223,7 +262,7 @@ impl State {
                         Some("Input capture requires a receiver client"),
                     );
                     let _ = connection.flush();
-                    self.clear_input_capture_eis_session(id, true);
+                    self.clear_input_capture_eis_session(id, true, false);
                     return Ok(PostAction::Remove);
                 }
 
@@ -248,8 +287,11 @@ impl State {
                     pointer: None,
                     keyboard: None,
                     flush_pending: false,
+                    backpressure: BackpressureTracker::default(),
                 });
-                self.flush_input_capture_eis(id);
+                if !self.flush_input_capture_eis_inner(id, true) {
+                    return Ok(PostAction::Remove);
+                }
             }
             EisRequestSourceEvent::Request(request) => match request {
                 EisRequest::Bind(bind) => {
@@ -274,10 +316,22 @@ impl State {
                             .get(&id)
                             .is_some_and(|sess| sess.state == CaptureState::Activated);
                         if is_active {
-                            self.input_capture_send_modifiers(id);
+                            if let Some(mods) = self
+                                .niri
+                                .input_capture
+                                .sessions
+                                .get(&id)
+                                .and_then(|sess| sess.current_modifiers())
+                            {
+                                self.with_input_capture_eis_raw(id, |eis| {
+                                    Self::send_input_capture_modifiers(eis, mods);
+                                });
+                            }
                         }
                     }
-                    self.flush_input_capture_eis(id);
+                    if !self.flush_input_capture_eis_inner(id, true) {
+                        return Ok(PostAction::Remove);
+                    }
                 }
                 EisRequest::DeviceClosed(closed) => {
                     let device = closed.device;
@@ -295,7 +349,9 @@ impl State {
                         sess.keys_pressed.clear();
                     }
                     device.remove();
-                    self.flush_input_capture_eis(id);
+                    if !self.flush_input_capture_eis_inner(id, true) {
+                        return Ok(PostAction::Remove);
+                    }
                     let no_devices = self
                         .niri
                         .input_capture
@@ -308,7 +364,7 @@ impl State {
                     }
                 }
                 EisRequest::Disconnect => {
-                    self.clear_input_capture_eis_session(id, true);
+                    self.clear_input_capture_eis_session(id, true, false);
                     return Ok(PostAction::Remove);
                 }
                 _ => {}
@@ -317,17 +373,31 @@ impl State {
         Ok(PostAction::Continue)
     }
 
-    fn clear_input_capture_eis_session(&mut self, id: InputCaptureSessionId, disable: bool) {
-        let flush_token = self
-            .niri
-            .input_capture
-            .sessions
-            .get_mut(&id)
-            .and_then(|sess| {
-                sess.eis_token = None;
+    /// Clears the EIS connection for a session, optionally disabling it and removing the
+    /// EIS event source. Dropping the connection intentionally discards any frames still
+    /// buffered from a backpressured receiver on teardown.
+    fn clear_input_capture_eis_session(
+        &mut self,
+        id: InputCaptureSessionId,
+        disable: bool,
+        remove_source: bool,
+    ) {
+        let (flush_token, eis_token) = match self.niri.input_capture.sessions.get_mut(&id) {
+            Some(sess) => {
+                let eis_token = if remove_source {
+                    sess.eis_token.take()
+                } else {
+                    sess.eis_token = None;
+                    None
+                };
                 sess.eis = None;
-                sess.eis_flush_retry.take()
-            });
+                (sess.eis_flush_retry.take(), eis_token)
+            }
+            None => (None, None),
+        };
+        if let Some(token) = eis_token {
+            self.niri.event_loop.remove(token);
+        }
         if let Some(token) = flush_token {
             self.niri.event_loop.remove(token);
         }
@@ -337,14 +407,62 @@ impl State {
     }
 
     pub(super) fn flush_input_capture_eis(&mut self, id: InputCaptureSessionId) {
-        let pending = match self.niri.input_capture.sessions.get_mut(&id) {
-            Some(sess) => sess.eis.as_mut().is_some_and(|eis| eis.flush()),
-            None => return,
-        };
-        self.update_input_capture_eis_flush_timer(id, pending);
+        let _ = self.flush_input_capture_eis_checked(id);
     }
 
-    fn update_input_capture_eis_flush_timer(&mut self, id: InputCaptureSessionId, pending: bool) {
+    pub(super) fn flush_input_capture_eis_checked(&mut self, id: InputCaptureSessionId) -> bool {
+        self.flush_input_capture_eis_inner(id, false)
+    }
+
+    /// Flushes the EIS connection and schedules a retry when it is backpressured.
+    ///
+    /// Returns `false` when the connection failed or remained backpressured for too long
+    /// and the session was torn down. `source_dispatching` must be true when called from
+    /// the EIS event source callback so that the source is removed by returning
+    /// `PostAction::Remove` instead of removing it from inside its own callback.
+    fn flush_input_capture_eis_inner(
+        &mut self,
+        id: InputCaptureSessionId,
+        source_dispatching: bool,
+    ) -> bool {
+        let outcome = match self.niri.input_capture.sessions.get_mut(&id) {
+            Some(sess) => match sess.eis.as_mut() {
+                Some(eis) => eis.flush(),
+                None => return true,
+            },
+            None => return true,
+        };
+        match outcome {
+            EisFlushOutcome::Flushed => {
+                if self.update_input_capture_eis_flush_timer(id, false) {
+                    true
+                } else {
+                    self.clear_input_capture_eis_session(id, true, !source_dispatching);
+                    false
+                }
+            }
+            EisFlushOutcome::WouldBlock => {
+                if self.update_input_capture_eis_flush_timer(id, true) {
+                    true
+                } else {
+                    warn!("failed to schedule input capture EIS flush retry");
+                    self.clear_input_capture_eis_session(id, true, !source_dispatching);
+                    false
+                }
+            }
+            EisFlushOutcome::Failed => {
+                self.clear_input_capture_eis_session(id, true, !source_dispatching);
+                false
+            }
+        }
+    }
+
+    /// Updates the EIS flush retry timer and returns whether the timer is in a valid state.
+    fn update_input_capture_eis_flush_timer(
+        &mut self,
+        id: InputCaptureSessionId,
+        pending: bool,
+    ) -> bool {
         const EIS_FLUSH_RETRY_INTERVAL: Duration = Duration::from_millis(10);
         let has_timer = self
             .niri
@@ -356,17 +474,33 @@ impl State {
             let token = self.niri.event_loop.insert_source(
                 Timer::from_duration(EIS_FLUSH_RETRY_INTERVAL),
                 move |_, _, state: &mut State| {
-                    let pending = match state.niri.input_capture.sessions.get_mut(&id) {
-                        Some(sess) => sess.eis.as_mut().is_some_and(|eis| eis.flush()),
-                        None => false,
+                    let outcome = match state.niri.input_capture.sessions.get_mut(&id) {
+                        Some(sess) => match sess.eis.as_mut() {
+                            Some(eis) => eis.flush(),
+                            None => {
+                                sess.eis_flush_retry = None;
+                                return TimeoutAction::Drop;
+                            }
+                        },
+                        None => return TimeoutAction::Drop,
                     };
-                    if pending {
-                        TimeoutAction::ToDuration(EIS_FLUSH_RETRY_INTERVAL)
-                    } else {
-                        if let Some(sess) = state.niri.input_capture.sessions.get_mut(&id) {
-                            sess.eis_flush_retry = None;
+                    match outcome {
+                        EisFlushOutcome::Flushed => {
+                            if let Some(sess) = state.niri.input_capture.sessions.get_mut(&id) {
+                                sess.eis_flush_retry = None;
+                            }
+                            TimeoutAction::Drop
                         }
-                        TimeoutAction::Drop
+                        EisFlushOutcome::WouldBlock => {
+                            TimeoutAction::ToDuration(EIS_FLUSH_RETRY_INTERVAL)
+                        }
+                        EisFlushOutcome::Failed => {
+                            if let Some(sess) = state.niri.input_capture.sessions.get_mut(&id) {
+                                sess.eis_flush_retry = None;
+                            }
+                            state.clear_input_capture_eis_session(id, true, true);
+                            TimeoutAction::Drop
+                        }
                     }
                 },
             );
@@ -375,9 +509,11 @@ impl State {
                     if let Some(sess) = self.niri.input_capture.sessions.get_mut(&id) {
                         sess.eis_flush_retry = Some(token);
                     }
+                    true
                 }
                 Err(err) => {
                     warn!("failed to schedule input capture EIS flush retry: {err:?}");
+                    false
                 }
             }
         } else if !pending && has_timer {
@@ -390,10 +526,13 @@ impl State {
             if let Some(token) = token {
                 self.niri.event_loop.remove(token);
             }
+            true
+        } else {
+            true
         }
     }
 
-    fn with_input_capture_eis<F>(&mut self, id: InputCaptureSessionId, f: F)
+    fn with_input_capture_eis_raw<F>(&mut self, id: InputCaptureSessionId, f: F)
     where
         F: FnOnce(&mut CaptureEis),
     {
@@ -402,6 +541,13 @@ impl State {
                 f(eis);
             }
         }
+    }
+
+    fn with_input_capture_eis<F>(&mut self, id: InputCaptureSessionId, f: F)
+    where
+        F: FnOnce(&mut CaptureEis),
+    {
+        self.with_input_capture_eis_raw(id, f);
         self.flush_input_capture_eis(id);
     }
 

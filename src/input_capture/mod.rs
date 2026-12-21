@@ -55,6 +55,8 @@ mod keymap;
 mod session;
 
 #[cfg(test)]
+pub(crate) use eis::{BackpressureTracker, EIS_BACKPRESSURE_TIMEOUT};
+#[cfg(test)]
 pub(crate) use session::{
     can_activate_input_capture_state, should_disable_cancelled_input_capture,
 };

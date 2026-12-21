@@ -368,7 +368,18 @@ async fn monitor_name(
     Ok(())
 }
 
-#[cfg(feature = "xdp-gnome-remote-desktop")]
+/// Whether a `NameOwnerChanged` signal represents the disappearance of a D-Bus
+/// connection's unique name (rather than a connection releasing a well-known name).
+#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
+pub(crate) fn is_unique_name_disappearance(
+    name: &str,
+    old_owner: &str,
+    new_owner_present: bool,
+) -> bool {
+    !new_owner_present && name == old_owner && old_owner.starts_with(':')
+}
+
+#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
 pub(crate) fn spawn_peer_disappearance_monitor<F>(
     conn: &zbus::Connection,
     mut on_disappeared: F,
@@ -400,11 +411,13 @@ where
             let Ok(args) = signal.args() else {
                 continue;
             };
-            let Some(name) = &**args.old_owner() else {
+            let Some(old_owner) = &**args.old_owner() else {
                 continue;
             };
-            if args.new_owner().is_none() {
-                on_disappeared(name.to_string());
+            let new_owner_present = args.new_owner().is_some();
+            let name = args.name().to_string();
+            if is_unique_name_disappearance(&name, old_owner.as_str(), new_owner_present) {
+                on_disappeared(old_owner.to_string());
             }
         }
     };

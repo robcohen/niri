@@ -2,8 +2,6 @@ use enumflags2::BitFlags;
 use reis::request::DeviceCapability;
 use smithay::utils::Point;
 
-#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
-use crate::dbus::peer_matches;
 use crate::input_capture::barriers::{
     barrier_hit, check_barrier, BarrierSide, PointerBarrier, Zone,
 };
@@ -12,7 +10,8 @@ use crate::input_capture::capabilities::{
     CAPABILITY_KEYBOARD, CAPABILITY_POINTER, SUPPORTED_CAPABILITIES,
 };
 use crate::input_capture::{
-    can_activate_input_capture_state, should_disable_cancelled_input_capture,
+    can_activate_input_capture_state, should_disable_cancelled_input_capture, BackpressureTracker,
+    EIS_BACKPRESSURE_TIMEOUT,
 };
 
 fn zone(x: i32, y: i32, width: i32, height: i32) -> Zone {
@@ -354,10 +353,6 @@ fn empty_session_capabilities_drop_all_requests() {
 
 #[test]
 fn activation_is_allowed_only_without_blockers() {
-    assert!(can_activate_input_capture_state(
-        false, false, false, false, false, false
-    ));
-
     for blockers in 0u8..64 {
         let locked = blockers & 1 != 0;
         let active_session = blockers & 2 != 0;
@@ -387,12 +382,15 @@ fn cancelled_capture_disables_only_after_input_release() {
     assert!(should_disable_cancelled_input_capture(true, true, true));
 }
 
-#[cfg(any(feature = "xdp-gnome-screencast", feature = "xdp-gnome-remote-desktop"))]
 #[test]
-fn peer_matching_requires_exact_session_owner() {
-    assert!(peer_matches(Some(":1.42"), Some(":1.42")));
-    assert!(!peer_matches(Some(":1.42"), Some(":1.43")));
-    assert!(!peer_matches(Some(":1.42"), None));
-    assert!(!peer_matches(None, Some(":1.42")));
-    assert!(!peer_matches(None, None));
+fn backpressure_times_out_after_continuous_stall() {
+    let start = std::time::Instant::now();
+    let mut tracker = BackpressureTracker::default();
+
+    assert!(!tracker.note_would_block(start));
+    assert!(!tracker.note_would_block(start + std::time::Duration::from_secs(4)));
+    assert!(tracker.note_would_block(start + EIS_BACKPRESSURE_TIMEOUT));
+
+    tracker.reset();
+    assert!(!tracker.note_would_block(start + EIS_BACKPRESSURE_TIMEOUT * 2));
 }
